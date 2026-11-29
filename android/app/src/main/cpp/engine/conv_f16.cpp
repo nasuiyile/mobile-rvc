@@ -71,26 +71,52 @@ Split make_split(int Co, int T, int tile, int threads) {
   return {tchunks, (cotiles + co_per_group - 1) / co_per_group, tiles_per_chunk * tile, co_per_group};
 }
 
-__attribute__((always_inline)) inline void flush(float* y, int ldy, int t0, float16x8_t (&acc)[8][3], bool first,
-                                                const ConvArgs& a, int cot) {
+// The finished sums of one output row of a tile (24 columns): residual add, store, and the
+// activated fp16 copy the next conv reads.
+__attribute__((always_inline)) inline void emit(const ConvArgs& a, int co, int t0, float32x4_t (&v)[6]) {
+  if (a.add) {
+    const float* p = a.add + static_cast<size_t>(co) * a.ldadd + t0;
 #pragma unroll
-  for (int c = 0; c < 8; ++c) {
-    int co = cot * 8 + c;
-    float* yp = y + static_cast<size_t>(co) * ldy + t0;
-    float b = (first && a.bias) ? a.bias[co] : 0.f;
-    float32x4_t bv = vdupq_n_f32(b);
-    bool add_prev = !first || a.accumulate;
+    for (int k = 0; k < 6; ++k) v[k] = vaddq_f32(vld1q_f32(p + 4 * k), v[k]);
+  }
+  if (a.y) {
+    float* yp = a.y + static_cast<size_t>(co) * a.ldy;
+    if (a.ystride == 1) {
+#pragma unroll
+      for (int k = 0; k < 6; ++k) vst1q_f32(yp + t0 + 4 * k, v[k]);
+    } else {
+      float tmp[kTT16];
+#pragma unroll
+      for (int k = 0; k < 6; ++k) vst1q_f32(tmp + 4 * k, v[k]);
+      const int n = std::min(kTT16, a.T - t0);
+      for (int i = 0; i < n; ++i) yp[static_cast<size_t>(t0 + i) * a.ystride] = tmp[i];
+    }
+  }
+  if (a.a) {
+    uint16_t* ap = static_cast<uint16_t*>(a.a) + static_cast<size_t>(co) * a.lda + t0;
+    const float32x4_t sc = vdupq_n_f32(a.scale), sl = vdupq_n_f32(a.slope), zero = vdupq_n_f32(0.f);
+    const bool scaled = a.scale != 1.f;
+    uint16x8_t h[3];
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
-      float32x4_t lo = vaddq_f32(vcvt_f32_f16(vget_low_f16(acc[c][k])), bv);
-      float32x4_t hi = vaddq_f32(vcvt_high_f32_f16(acc[c][k]), bv);
-      if (add_prev) {
-        lo = vaddq_f32(lo, vld1q_f32(yp + 8 * k));
-        hi = vaddq_f32(hi, vld1q_f32(yp + 8 * k + 4));
+      float32x4_t lo = v[2 * k], hi = v[2 * k + 1];
+      if (scaled) {
+        lo = vmulq_f32(lo, sc);
+        hi = vmulq_f32(hi, sc);
       }
-      vst1q_f32(yp + 8 * k, lo);
-      vst1q_f32(yp + 8 * k + 4, hi);
-      acc[c][k] = vdupq_n_f16(0);
+      lo = vbslq_f32(vcltq_f32(lo, zero), vmulq_f32(lo, sl), lo);
+      hi = vbslq_f32(vcltq_f32(hi, zero), vmulq_f32(hi, sl), hi);
+      h[k] = vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi)));
+    }
+    if (t0 + kTT16 <= a.T) {
+#pragma unroll
+      for (int k = 0; k < 3; ++k) vst1q_u16(ap + 8 * k, h[k]);
+    } else {
+      uint16_t tmp[kTT16];
+#pragma unroll
+      for (int k = 0; k < 3; ++k) vst1q_u16(tmp + 8 * k, h[k]);
+      for (int i = std::max(0, a.T - t0); i < kTT16; ++i) tmp[i] = 0;
+      memcpy(ap, tmp, sizeof(tmp));
     }
   }
 }
@@ -101,6 +127,7 @@ void tile_f16(const ConvArgs& a, int cot, int t0) {
   const int Ci = a.Ci, nt = a.ntaps;
   const int ci_chunk = std::max(1, kFlushTerms / std::max(1, nt));
   float16x8_t acc[8][3];
+  float32x4_t sum[8][6];  // fp32 running sums of this tile
 #pragma unroll
   for (int c = 0; c < 8; ++c)
 #pragma unroll
@@ -123,9 +150,32 @@ void tile_f16(const ConvArgs& a, int cot, int t0) {
 #undef RVC_FMA
       }
     }
-    flush(a.y, a.ldy, t0, acc, first, a, cot);
+    // flush the fp16 partial sums into the fp32 ones
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      const int co = cot * 8 + c;
+      const float32x4_t bv = vdupq_n_f32((first && a.bias) ? a.bias[co] : 0.f);
+      const float* pp = (first && a.prev) ? a.prev + static_cast<size_t>(co) * a.ldprev + t0 : nullptr;
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        float32x4_t lo = vaddq_f32(vcvt_f32_f16(vget_low_f16(acc[c][k])), bv);
+        float32x4_t hi = vaddq_f32(vcvt_high_f32_f16(acc[c][k]), bv);
+        if (!first) {
+          lo = vaddq_f32(lo, sum[c][2 * k]);
+          hi = vaddq_f32(hi, sum[c][2 * k + 1]);
+        } else if (pp) {
+          lo = vaddq_f32(lo, vld1q_f32(pp + 8 * k));
+          hi = vaddq_f32(hi, vld1q_f32(pp + 8 * k + 4));
+        }
+        sum[c][2 * k] = lo;
+        sum[c][2 * k + 1] = hi;
+        acc[c][k] = vdupq_n_f16(0);
+      }
+    }
     first = false;
   }
+#pragma unroll
+  for (int c = 0; c < 8; ++c) emit(a, cot * 8 + c, t0, sum[c]);
 }
 
 }  // namespace

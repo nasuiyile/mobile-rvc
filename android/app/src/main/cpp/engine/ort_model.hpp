@@ -46,8 +46,14 @@ class OnnxModel {
   const std::string& backend_used() const { return used_; }
   const std::string& warning() const { return warning_; }
   double load_ms() const { return load_ms_; }
+  // Kernel thread ids of the session's intra-op threads (scheduler hints such as ADPF).
+  std::vector<int> thread_ids() const;
 
  private:
+  // The session's intra-op threads are created by us, not by ONNX Runtime, so that they run
+  // on the chosen cores at the priority of the decoder's helpers and can be named to the OS.
+  struct Threads;
+  std::shared_ptr<Threads> threads_;  // declared before session_: must outlive it
   std::unique_ptr<Ort::Session> session_;
   std::string used_, warning_;
   double load_ms_ = 0;

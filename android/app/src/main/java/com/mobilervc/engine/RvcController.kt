@@ -477,9 +477,12 @@ object RvcController {
         busy = null
         benchResult = if (r.has("error")) r.getString("error") else {
             val be = r.optJSONObject("engine")?.optJSONObject("backends")
-            "每块 %.0f ms：平均 %.1f ms（HuBERT %.1f / 声码器 %.1f），最慢 %.1f ms，实时率 %.2f\n后端：%s".format(
-                r.getDouble("block_ms"), r.getDouble("avg_ms"), r.getDouble("hubert_ms"), r.getDouble("dec_ms"),
-                r.getDouble("worst_ms"), r.getDouble("rtf"), be?.toString() ?: "-",
+            "每块 %.0f ms：平均 %.1f ms，最慢 %.1f ms，实时率 %.2f\nHuBERT %.1f · 音高 %.1f · 检索 %.1f · 编码 %.1f · flow %.1f · 声码器 %.1f · 后处理 %.1f\n后端：%s · %d 线程 · 性能提示 %s".format(
+                r.getDouble("block_ms"), r.getDouble("avg_ms"), r.getDouble("worst_ms"), r.getDouble("rtf"),
+                r.getDouble("hubert_ms"), r.optDouble("f0_ms", 0.0), r.optDouble("index_ms", 0.0), r.optDouble("enc_ms", 0.0),
+                r.optDouble("flow_ms", 0.0), r.getDouble("dec_ms"), r.optDouble("post_ms", 0.0),
+                be?.toString() ?: "-", r.optInt("threads", 0),
+                r.optInt("adpf_threads", 0).let { if (it > 0) "$it 线程" else "不可用" },
             )
         }
     }

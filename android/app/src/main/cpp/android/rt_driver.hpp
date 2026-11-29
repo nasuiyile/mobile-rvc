@@ -59,6 +59,7 @@ class RealtimeDriver {
   std::condition_variable cv_;
   std::atomic<int64_t> in_overflows_{0}, out_underruns_{0}, dropped_{0}, blocks_{0}, late_blocks_{0};
   std::atomic<double> last_ms_{0}, avg_ms_{0}, max_ms_{0};
+  std::atomic<int> adpf_threads_{0};  // threads in the performance-hint session (0: none)
   mutable std::mutex err_mu_;
   std::string last_error_;
   void set_error(const std::string& e);
@@ -102,6 +103,25 @@ class RealtimeDriver {
   static aaudio_data_callback_result_t in_cb(AAudioStream*, void*, void*, int32_t);
   static aaudio_data_callback_result_t out_cb(AAudioStream*, void*, void*, int32_t);
   static void err_cb(AAudioStream*, void*, aaudio_result_t);
+};
+
+// ADPF (Android 13+) performance-hint session over the calling thread and all of the
+// engine's compute helpers. Those sleep between blocks: without the hint every block starts
+// on cores that have clocked down and take tens of milliseconds to ramp up again. Does
+// nothing where the platform has no hint manager.
+class PerfHint {
+ public:
+  PerfHint(const RvcEngine& engine, double block_ms);
+  ~PerfHint();
+  PerfHint(const PerfHint&) = delete;
+  PerfHint& operator=(const PerfHint&) = delete;
+  void report(double ms);       // how long a block took
+  void workload_increase();     // a burst of work starts after idling
+  int threads() const { return threads_; }
+
+ private:
+  void* session_ = nullptr;
+  int threads_ = 0;
 };
 
 // CPU topology helpers (big-core detection from cpufreq).

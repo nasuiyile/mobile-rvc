@@ -67,7 +67,7 @@ data class Settings(
     /** Engine cfg of an offline conversion (CPU threads and the vocoder's precision as for realtime). */
     fun offlineConfig(device: JSONObject?): JSONObject {
         val big = device?.optJSONArray("big_cores") ?: JSONArray()
-        val nThreads = if (threads > 0) threads else maxOf(1, minOf(6, big.length()))
+        val nThreads = if (threads > 0) threads else autoThreads(big.length())
         return JSONObject().put("threads", nThreads).put("affinity", big).put("fp16", fp16).put("sid", sid)
     }
 
@@ -77,7 +77,7 @@ data class Settings(
 
     fun engineConfig(ctx: Context, device: JSONObject?): JSONObject {
         val big = device?.optJSONArray("big_cores") ?: JSONArray()
-        val nThreads = if (threads > 0) threads else maxOf(1, minOf(6, big.length()))
+        val nThreads = if (threads > 0) threads else autoThreads(big.length())
         fun be(id: String) = JSONObject().put("backend", id).put("fp16", fp16).put("threads", nThreads)
         return JSONObject()
             .put("sample_rate", 48000)
@@ -90,13 +90,27 @@ data class Settings(
             .put("affinity", big)
             .put("cache_dir", ctx.cacheDir.resolve("accel_cache").absolutePath)
             .put("hubert", be(hubertBackend))
-            .put("fcpe", JSONObject().put("backend", "cpu").put("threads", minOf(2, nThreads)))
+            // threads: the engine's choice (all of them; FCPE runs before HuBERT, or beside an accelerator)
+            .put("fcpe", JSONObject().put("backend", "cpu"))
             .put("synth", JSONObject().put("backend", "cpu").put("threads", nThreads))
             .put("dec", be(decBackend))
     }
 
     companion object {
         private const val PREFS = "settings"
+
+        /**
+         * Compute threads for "auto": the big cores, six at most, and from six big cores on one
+         * less than there are. All threads of a parallel step have to finish it, so a thread that
+         * shares its core (with the audio threads, the UI, the app in front in virtual-mic mode,
+         * or because the system keeps the prime core for the foreground app) holds up the rest;
+         * measured with one busy foreign thread, a free core beats the extra thread.
+         */
+        fun autoThreads(bigCores: Int): Int = when {
+            bigCores <= 0 -> 4
+            bigCores >= 6 -> minOf(6, bigCores - 1)
+            else -> bigCores
+        }
 
         fun load(ctx: Context): Settings {
             val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

@@ -34,6 +34,50 @@ Split make_split(int Co, int T, int tile, int threads) {
   return {tchunks, (cotiles + co_per_group - 1) / co_per_group, tiles_per_chunk * tile, co_per_group};
 }
 
+#if defined(__aarch64__)
+// The finished sums of one output row of a tile (12 columns), see conv_kernels.hpp.
+__attribute__((always_inline)) inline void emit(const ConvArgs& a, int co, int t0, float32x4_t (&v)[3]) {
+  if (a.add) {
+    const float* p = a.add + static_cast<size_t>(co) * a.ldadd + t0;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) v[k] = vaddq_f32(vld1q_f32(p + 4 * k), v[k]);
+  }
+  if (a.y) {
+    float* yp = a.y + static_cast<size_t>(co) * a.ldy;
+    if (a.ystride == 1) {
+  #pragma unroll
+    for (int k = 0; k < 3; ++k) vst1q_f32(yp + t0 + 4 * k, v[k]);
+    } else {
+      float tmp[kTT32];
+  #pragma unroll
+    for (int k = 0; k < 3; ++k) vst1q_f32(tmp + 4 * k, v[k]);
+      const int n = std::min(kTT32, a.T - t0);
+      for (int i = 0; i < n; ++i) yp[static_cast<size_t>(t0 + i) * a.ystride] = tmp[i];
+    }
+  }
+  if (a.a) {
+    float* ap = static_cast<float*>(a.a) + static_cast<size_t>(co) * a.lda + t0;
+    const float32x4_t sc = vdupq_n_f32(a.scale), sl = vdupq_n_f32(a.slope), zero = vdupq_n_f32(0.f);
+    float32x4_t u[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      u[k] = a.scale != 1.f ? vmulq_f32(v[k], sc) : v[k];
+      u[k] = vbslq_f32(vcltq_f32(u[k], zero), vmulq_f32(u[k], sl), u[k]);
+    }
+    if (t0 + kTT32 <= a.T) {
+  #pragma unroll
+    for (int k = 0; k < 3; ++k) vst1q_f32(ap + 4 * k, u[k]);
+    } else {
+      float tmp[kTT32];
+  #pragma unroll
+    for (int k = 0; k < 3; ++k) vst1q_f32(tmp + 4 * k, u[k]);
+      for (int i = std::max(0, a.T - t0); i < kTT32; ++i) tmp[i] = 0.f;
+      memcpy(ap, tmp, sizeof(tmp));
+    }
+  }
+}
+#endif
+
 void tile_f32(const ConvArgs& a, int cot, int t0) {
   const float* W = static_cast<const float*>(a.w);
   const float* X = static_cast<const float*>(a.x);
@@ -58,15 +102,20 @@ void tile_f32(const ConvArgs& a, int cot, int t0) {
 #undef RVC_FMA
     }
   }
+  // unrolled: an acc[] indexed by a loop variable would live in memory, and the loop above
+  // would store all 24 sums back on every iteration
+#pragma unroll
   for (int c = 0; c < 8; ++c) {
     int co = cot * 8 + c;
-    float* yp = a.y + static_cast<size_t>(co) * a.ldy + t0;
     float32x4_t b = vdupq_n_f32(a.bias ? a.bias[co] : 0.f);
+    const float* pp = a.prev ? a.prev + static_cast<size_t>(co) * a.ldprev + t0 : nullptr;
+    float32x4_t v[3];
+#pragma unroll
     for (int k = 0; k < 3; ++k) {
-      float32x4_t v = vaddq_f32(acc[c][k], b);
-      if (a.accumulate) v = vaddq_f32(v, vld1q_f32(yp + 4 * k));
-      vst1q_f32(yp + 4 * k, v);
+      v[k] = vaddq_f32(acc[c][k], b);
+      if (pp) v[k] = vaddq_f32(v[k], vld1q_f32(pp + 4 * k));
     }
+    emit(a, co, t0, v);
   }
 #else
   float acc[8][kTT32] = {};
@@ -83,9 +132,21 @@ void tile_f32(const ConvArgs& a, int cot, int t0) {
   }
   for (int c = 0; c < 8; ++c) {
     int co = cot * 8 + c;
-    float* yp = a.y + static_cast<size_t>(co) * a.ldy + t0;
     float b = a.bias ? a.bias[co] : 0.f;
-    for (int t = 0; t < kTT32; ++t) yp[t] = acc[c][t] + b + (a.accumulate ? yp[t] : 0.f);
+    const float* pp = a.prev ? a.prev + static_cast<size_t>(co) * a.ldprev + t0 : nullptr;
+    const float* ad = a.add ? a.add + static_cast<size_t>(co) * a.ldadd + t0 : nullptr;
+    float* yp = a.y ? a.y + static_cast<size_t>(co) * a.ldy : nullptr;
+    float* ap = a.a ? static_cast<float*>(a.a) + static_cast<size_t>(co) * a.lda + t0 : nullptr;
+    for (int t = 0; t < kTT32; ++t) {
+      float v = acc[c][t] + b;
+      if (pp) v += pp[t];
+      if (ad) v = ad[t] + v;
+      if (yp && (a.ystride == 1 || t0 + t < a.T)) yp[static_cast<size_t>(t0 + t) * a.ystride] = v;
+      if (ap) {
+        float u = a.scale != 1.f ? v * a.scale : v;
+        ap[t] = t0 + t < a.T ? (u < 0 ? u * a.slope : u) : 0.f;
+      }
+    }
   }
 #endif
 }

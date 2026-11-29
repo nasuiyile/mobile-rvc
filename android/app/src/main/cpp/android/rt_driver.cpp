@@ -15,6 +15,7 @@
 
 #include "../engine/common.hpp"
 #include "../engine/rvc_engine.hpp"
+#include "../engine/thread_pool.hpp"
 #include "../engine/wav.hpp"
 
 namespace rvc {
@@ -450,18 +451,45 @@ void RealtimeDriver::reader_loop() {
   }
 }
 
+// ------------------------------------------------------------------ performance hints
+PerfHint::PerfHint(const RvcEngine& engine, double block_ms) {
+  Adpf& hint = adpf();
+  if (!hint.ok) return;
+  void* mgr = hint.get_manager();
+  if (!mgr) return;
+  std::vector<int32_t> tids{gettid()};
+  for (int t : engine.compute_thread_ids()) tids.push_back(t);
+  // target: done at 70% of the block period, the rest is headroom against dropouts
+  const int64_t target_ns = static_cast<int64_t>(block_ms * 1e6 * 0.7);
+  session_ = hint.create(mgr, tids.data(), tids.size(), target_ns);
+  if (session_) threads_ = static_cast<int>(tids.size());
+  else if ((session_ = hint.create(mgr, tids.data(), 1, target_ns))) threads_ = 1;
+  RVC_LOGI("ADPF hint session: %d of %zu threads", threads_, tids.size());
+}
+
+PerfHint::~PerfHint() {
+  if (session_) adpf().close(session_);
+}
+
+void PerfHint::report(double ms) {
+  if (session_) adpf().report(session_, static_cast<int64_t>(ms * 1e6));
+}
+
+void PerfHint::workload_increase() {
+  if (session_ && adpf().workload_increase) adpf().workload_increase(session_, true, false, "rvc wake");
+}
+
 void RealtimeDriver::worker_loop() {
   setpriority(PRIO_PROCESS, 0, -19);
-  Adpf& hint = adpf();
-  void* session = nullptr;
+  // This thread takes part in every parallel section of a block (it is thread 0 of the
+  // ONNX Runtime pools and of the decoder's): on a little core it would hold all of them up.
+  set_thread_affinity(engine_->compute_affinity());
+  PerfHint hint(*engine_, 1000.0 * block_ / sr_);
+  adpf_threads_ = hint.threads();
   const int64_t block_ns = static_cast<int64_t>(1e9 * block_ / sr_);
-  if (hint.ok) {
-    void* mgr = hint.get_manager();
-    int32_t tid = gettid();
-    if (mgr) session = hint.create(mgr, &tid, 1, block_ns * 8 / 10);
-  }
   std::vector<float> in(block_), out(block_);
   double avg = 0;
+  unsigned repin_tick = 0;
   while (running_.load()) {
     if (restart_.exchange(false)) {
       close_streams();
@@ -475,6 +503,10 @@ void RealtimeDriver::worker_loop() {
     if (std::chrono::duration<double, std::milli>(Clock::now() - wd_checked_).count() > 50.0) {
       wd_checked_ = Clock::now();
       watch_streams();
+      if (++repin_tick % 40 == 0) {  // every 2 s: see RvcEngine::repin_threads()
+        set_thread_affinity(engine_->compute_affinity());
+        engine_->repin_threads();
+      }
     }
     if (idle_pending_.exchange(false)) in_ring_.skip(in_ring_.available());
     if (wake_pending_.exchange(false)) {
@@ -482,7 +514,7 @@ void RealtimeDriver::worker_loop() {
       // while the first real block is still being captured, run one silent block so caches,
       // thread pools and CPU clocks are warm when it arrives.
       in_ring_.skip(in_ring_.available());
-      if (session && hint.workload_increase) hint.workload_increase(session, true, false, "rvc wake");
+      hint.workload_increase();
       engine_->reset_state();
       if (opt_.warmup && !opt_.passthrough) {
         try {
@@ -531,7 +563,7 @@ void RealtimeDriver::worker_loop() {
       }
     }
     double ms = ms_since(t0);
-    if (session) hint.report(session, static_cast<int64_t>(ms * 1e6));
+    hint.report(ms);
     if (opt_.output_gain != 1.f)
       for (auto& v : out) v *= opt_.output_gain;
     if (opt_.local_output) out_ring_.write(out.data(), out.size());
@@ -559,7 +591,6 @@ void RealtimeDriver::worker_loop() {
     if (n > 2) max_ms_ = std::max(max_ms_.load(), ms);
     if (ms * 1e6 > block_ns) late_blocks_.fetch_add(1);
   }
-  if (session) hint.close(session);
 }
 
 Json RealtimeDriver::status() const {
@@ -581,6 +612,7 @@ Json RealtimeDriver::status() const {
   j.set("in_exclusive", in_exclusive_);
   j.set("out_exclusive", out_exclusive_);
   j.set("adpf", adpf().ok);
+  j.set("adpf_threads", adpf_threads_.load());
   // capture health: is audio expected right now, when did the converter last get a block, and
   // was it real sound
   const int cm = capture_mode_.load();

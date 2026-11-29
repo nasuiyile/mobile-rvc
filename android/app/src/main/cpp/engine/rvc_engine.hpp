@@ -38,7 +38,10 @@ struct EngineConfig {
   bool phase_lock = false;      // experimental: NSF sine phase continuous across blocks
   bool deterministic = false;   // zero noise (tests)
   int index_nprobe = 0;         // 0 = value stored in the index
-  bool parallel_f0 = true;      // FCPE concurrently with HuBERT
+  // FCPE concurrently with HuBERT. By default only when HuBERT runs on an accelerator (the
+  // CPU cores are idle meanwhile); on the CPU the two run one after the other with all
+  // threads each, which measures the same and never puts more threads than cores to work.
+  bool parallel_f0 = false;
   BackendConfig hubert, fcpe, synth, dec;
 
   static EngineConfig from_json(const Json& j);
@@ -82,6 +85,14 @@ class RvcEngine {
   LiveParams params;
   BlockStats stats() const;
   Json info() const;
+  // Kernel thread ids of all helper threads that compute blocks (the caller of
+  // process_block() is not among them), and the cores they are meant to run on.
+  std::vector<int> compute_thread_ids() const;
+  const std::vector<int>& compute_affinity() const { return cfg_.dec.affinity; }
+  // Puts the helper threads back on their cores. Android moves a process between cpusets as
+  // it goes to the background and returns, and kernels before 6.2 drop a thread's own
+  // affinity on every such move: the helpers could then land on little cores for good.
+  void repin_threads() const;
 
  private:
   struct Worker;

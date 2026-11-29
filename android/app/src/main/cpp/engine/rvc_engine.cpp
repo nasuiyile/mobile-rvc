@@ -8,6 +8,7 @@
 #include "common.hpp"
 #include "ivf_index.hpp"
 #include "native_decoder.hpp"
+#include "thread_pool.hpp"
 
 namespace rvc {
 
@@ -19,8 +20,15 @@ struct RvcEngine::Worker {
   std::function<void()> job;
   std::exception_ptr err;
   bool pending = false, done = true, quit = false;
+  std::atomic<int> tid{0};
 
-  Worker() { th = std::thread([this] { loop(); }); }
+  explicit Worker(const std::vector<int>& affinity) {
+    th = std::thread([this, affinity] {
+      setup_compute_thread(affinity, "rvc-f0");
+      tid = current_tid();
+      loop();
+    });
+  }
   ~Worker() {
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -67,6 +75,9 @@ struct RvcEngine::Worker {
 };
 
 // ------------------------------------------------------------------ config
+// accelerators (fixed tensor shapes, the work happens off the CPU cores)
+static bool is_static_backend(Backend b) { return b != Backend::CPU && b != Backend::XNNPACK; }
+
 static BackendConfig backend_from_json(const Json& j, const BackendConfig& def) {
   BackendConfig b = def;
   if (!j.is_object()) return b;
@@ -101,18 +112,23 @@ EngineConfig EngineConfig::from_json(const Json& j) {
   c.phase_lock = j.bool_or("phase_lock", c.phase_lock);
   c.deterministic = j.bool_or("deterministic", c.deterministic);
   c.index_nprobe = static_cast<int>(j.num_or("index_nprobe", c.index_nprobe));
-  c.parallel_f0 = j.bool_or("parallel_f0", c.parallel_f0);
   BackendConfig def;
   def.threads = static_cast<int>(j.num_or("threads", def.threads));
   def.cache_dir = j.str_or("cache_dir", "");
   if (j.get("affinity").is_array())
     for (auto& v : j["affinity"].items()) def.affinity.push_back(v.i32());
-  BackendConfig small = def;
-  small.threads = std::max(1, std::min(2, def.threads));
   c.hubert = backend_from_json(j.get("hubert"), def);
-  c.fcpe = backend_from_json(j.get("fcpe"), small);
+  c.fcpe = backend_from_json(j.get("fcpe"), def);
   c.synth = backend_from_json(j.get("synth"), def);
   c.dec = backend_from_json(j.get("dec"), def);
+  const bool hubert_on_cpu = !is_static_backend(c.hubert.backend) || c.hubert.backend == Backend::NATIVE;
+  c.parallel_f0 = j.bool_or("parallel_f0", !hubert_on_cpu);
+  if (c.parallel_f0 && hubert_on_cpu) {
+    // asked for explicitly: the two then share the cores instead of competing for them
+    auto given = [&](const char* sec) { return j.get(sec).is_object() && j[sec].get("threads").is_number(); };
+    if (!given("fcpe")) c.fcpe.threads = 1;
+    if (!given("hubert")) c.hubert.threads = std::max(1, def.threads - 1);
+  }
   return c;
 }
 
@@ -134,8 +150,6 @@ Json EngineConfig::to_json() const {
 // ------------------------------------------------------------------ engine
 RvcEngine::RvcEngine(std::string assets_dir) : assets_(std::move(assets_dir)) {}
 RvcEngine::~RvcEngine() = default;
-
-static bool is_static_backend(Backend b) { return b != Backend::CPU && b != Backend::XNNPACK; }
 
 // A model's graph files are copies of the app's templates, made when the model was imported;
 // its weights.bin is laid out as the template's manifest says. When an app update ships
@@ -262,7 +276,7 @@ void RvcEngine::load(const std::string& model_dir, const EngineConfig& cfg) {
   }
   if (meta_.bool_or("has_index", false) && file_exists(join_path(model_dir, "index.bin")))
     index_.reset(new IvfIndex(join_path(model_dir, "index.bin")));
-  worker_.reset(cfg.parallel_f0 ? new Worker() : nullptr);
+  worker_.reset(cfg.parallel_f0 ? new Worker(cfg.fcpe.affinity) : nullptr);
   reset_state();
   loaded_ = true;
 }
@@ -323,6 +337,25 @@ double RvcEngine::algorithmic_latency() const {
 BlockStats RvcEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
   return stats_;
+}
+
+std::vector<int> RvcEngine::compute_thread_ids() const {
+  std::vector<int> ids;
+  auto add = [&](const std::vector<int>& v) {
+    for (int t : v)
+      if (t > 0 && std::find(ids.begin(), ids.end(), t) == ids.end()) ids.push_back(t);
+  };
+  for (const OnnxModel* m : {hubert_.get(), fcpe_.get(), enc_.get(), flow_.get()})
+    if (m) add(m->thread_ids());
+  for (auto& d : dec_) add(d.second->thread_ids());
+  if (native_dec_) add(native_dec_->thread_ids());
+  if (worker_) add({worker_->tid.load()});
+  return ids;
+}
+
+void RvcEngine::repin_threads() const {
+  if (cfg_.dec.affinity.empty()) return;
+  for (int t : compute_thread_ids()) set_thread_affinity(cfg_.dec.affinity, t);
 }
 
 Json RvcEngine::info() const {

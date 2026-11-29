@@ -1,6 +1,8 @@
 // JNI surface for com.mobilervc.engine.Native (all results are JSON strings).
 #include <fcntl.h>
 #include <jni.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -14,6 +16,7 @@
 #include "../engine/ort_model.hpp"
 #include "../engine/offline.hpp"
 #include "../engine/rvc_engine.hpp"
+#include "../engine/thread_pool.hpp"
 #include "offline_file.hpp"
 #include "rt_driver.hpp"
 
@@ -169,25 +172,49 @@ JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_bench(JNIEnv* env, jc
     int bf = e.block_frame(), sr = e.sample_rate();
     std::vector<float> in(bf), out(bf);
     for (int i = 0; i < bf; ++i) in[i] = 0.2f * std::sin(2 * M_PI * 220.0 * i / sr);
+    // measure as the realtime worker runs: on the compute cores, at its priority (this is a
+    // Java pool thread; both are put back afterwards)
+    struct AsWorker {
+      cpu_set_t cpus;
+      bool have = sched_getaffinity(0, sizeof(cpus), &cpus) == 0;
+      int nice = getpriority(PRIO_PROCESS, 0);
+      explicit AsWorker(const std::vector<int>& affinity) {
+        set_thread_affinity(affinity);
+        setpriority(PRIO_PROCESS, 0, -19);
+      }
+      ~AsWorker() {
+        if (have) sched_setaffinity(0, sizeof(cpus), &cpus);
+        setpriority(PRIO_PROCESS, 0, nice);
+      }
+    } as_worker(e.compute_affinity());
+    double bms = 1000.0 * bf / sr;
+    PerfHint hint(e, bms);
     for (int i = 0; i < 3; ++i) e.process_block(in.data(), out.data());
-    double tot = 0, worst = 0, dec = 0, hub = 0;
+    // paced like realtime use (a block, then idle until the next one is due) when the engine
+    // keeps up: back-to-back blocks would keep the CPU clocks up and flatter the result
+    double tot = 0, worst = 0, sum[7] = {0};
     for (int i = 0; i < iters; ++i) {
+      auto t0 = Clock::now();
       e.process_block(in.data(), out.data());
       BlockStats s = e.stats();
       tot += s.total_ms;
-      dec += s.dec_ms;
-      hub += s.hubert_ms;
+      const double v[7] = {s.hubert_ms, s.f0_ms, s.index_ms, s.enc_ms, s.flow_ms, s.dec_ms, s.post_ms};
+      for (int k = 0; k < 7; ++k) sum[k] += v[k];
       worst = std::max(worst, s.total_ms);
+      hint.report(s.total_ms);
+      double rest = std::min(bms, 400.0) - ms_since(t0);
+      if (rest > 0) usleep(static_cast<useconds_t>(rest * 1000));
     }
     e.reset_state();
     Json r = Json::object();
-    double bms = 1000.0 * bf / sr;
     r.set("block_ms", bms);
     r.set("avg_ms", tot / iters);
     r.set("worst_ms", worst);
-    r.set("hubert_ms", hub / iters);
-    r.set("dec_ms", dec / iters);
+    const char* names[7] = {"hubert_ms", "f0_ms", "index_ms", "enc_ms", "flow_ms", "dec_ms", "post_ms"};
+    for (int k = 0; k < 7; ++k) r.set(names[k], sum[k] / iters);
     r.set("rtf", tot / iters / bms);
+    r.set("adpf_threads", hint.threads());
+    r.set("threads", e.config().dec.threads);
     r.set("engine", e.info());
     return jstr(env, r.dump());
   } catch (const std::exception& ex) {

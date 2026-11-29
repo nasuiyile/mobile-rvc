@@ -10,12 +10,14 @@
 //
 // k=v pairs override config keys or live params (pitch, formant, index_rate, rms_mix_rate,
 // threshold); e.g. block_time=0.3 dec.backend=webgpu threads=4.
+#include <atomic>
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../engine/common.hpp"
@@ -26,6 +28,7 @@
 #include "../engine/offline.hpp"
 #include "../engine/ort_model.hpp"
 #include "../engine/rvc_engine.hpp"
+#include "../engine/thread_pool.hpp"
 #include "../engine/wav.hpp"
 #ifdef __ANDROID__
 #include <fcntl.h>
@@ -69,7 +72,7 @@ static Json parse_overrides(Json cfg, int argc, char** argv, int start, Json* li
     std::string k = a.substr(0, eq), v = a.substr(eq + 1);
     Json val = parse_value(v);
     if (k == "pitch" || k == "formant" || k == "index_rate" || k == "rms_mix_rate" || k == "threshold" ||
-        k == "input_nr" || k == "output_nr") {
+        k == "input_nr" || k == "output_nr" || k == "iters" || k == "paced") {
       live->set(k, val);
       continue;
     }
@@ -342,6 +345,65 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
+    if (cmd == "pooltest") {
+      // thread pool self-check: every task of every loop runs exactly once, also when the
+      // workers are asleep, spinning, or still on their way out of the previous loop:
+      // pooltest [threads=6] [loops=200000]
+      int th = argc > 2 ? atoi(argv[2]) : 6, loops = argc > 3 ? atoi(argv[3]) : 200000;
+      ThreadPool pool(th);
+      std::mt19937 rng(11);
+      std::vector<std::atomic<int>> hits(256);
+      long long tasks = 0, bad = 0;
+      auto t0 = Clock::now();
+      for (int l = 0; l < loops; ++l) {
+        int n = 1 + static_cast<int>(rng() % 200);
+        for (int i = 0; i < n; ++i) hits[i].store(0, std::memory_order_relaxed);
+        int work = static_cast<int>(rng() % 3);  // empty, short and longer tasks
+        pool.parallel_for(n, [&](int i) {
+          volatile int x = 0;
+          for (int k = 0; k < work * 200; ++k) x = x + k;
+          hits[i].fetch_add(1, std::memory_order_relaxed);
+        });
+        for (int i = 0; i < n; ++i) bad += hits[i].load(std::memory_order_relaxed) != 1;
+        tasks += n;
+        unsigned r = rng() % 2000;
+        if (r == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));         // workers asleep
+        else if (r < 20) std::this_thread::sleep_for(std::chrono::microseconds(100));  // about to sleep
+      }
+      printf("pooltest threads=%d: %d loops, %lld tasks, %lld wrong, %.0f ms\n", th, loops, tasks, bad, ms_since(t0));
+      return bad == 0 ? 0 : 1;
+    }
+    if (cmd == "decbench" && argc >= 3) {
+      // native decoder alone: decbench <model_dir> [T=35] [threads=4] [iters=20] [fp16=1]
+      // prints avg / best time and a checksum of the output (bit-exactness across builds)
+      std::string dir = argv[2];
+      int T = argc > 3 ? atoi(argv[3]) : 35, th = argc > 4 ? atoi(argv[4]) : 4, iters = argc > 5 ? atoi(argv[5]) : 20;
+      bool f16 = argc > 6 ? atoi(argv[6]) != 0 : true;
+      Json meta = Json::parse(read_file(join_path(dir, "model.json")));
+      int upp = meta["upp"].i32(), gin = static_cast<int>(meta.num_or("gin_channels", 256));
+      std::string eg = read_file(join_path(dir, "emb_g.bin"));
+      std::vector<float> g(reinterpret_cast<const float*>(eg.data()), reinterpret_cast<const float*>(eg.data()) + gin);
+      NativeDecoder nd2(dir, g, th, f16, {});
+      std::mt19937 rng(7);
+      std::normal_distribution<float> nd(0.f, 1.f);
+      std::vector<float> z(static_cast<size_t>(nd2.in_channels()) * T), har(static_cast<size_t>(T) * upp), o(har.size());
+      for (auto& v : z) v = nd(rng) * 0.6f;
+      for (size_t i = 0; i < har.size(); ++i) har[i] = std::tanh(-0.83f * 0.1f * std::sin(2 * M_PI * 180.0 * i / (upp * 100.0)));
+      for (int i = 0; i < 3; ++i) nd2.run(z.data(), T, har.data(), o.data());
+      double sum = 0, best = 1e9;
+      for (int i = 0; i < iters; ++i) {
+        auto t = Clock::now();
+        nd2.run(z.data(), T, har.data(), o.data());
+        double ms = ms_since(t);
+        sum += ms;
+        best = std::min(best, ms);
+      }
+      uint64_t h = 1469598103934665603ull;
+      for (size_t i = 0; i < o.size() * 4; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(o.data())[i]) * 1099511628211ull;
+      printf("decbench T=%d threads=%d %s: avg %.2f ms, best %.2f ms, checksum %016llx\n", T, th, nd2.fp16() ? "fp16" : "fp32",
+             sum / iters, best, static_cast<unsigned long long>(h));
+      return 0;
+    }
     if (cmd == "failtest" && argc >= 4) {
       // failtest <model_dir> <backend>: a session that cannot be built (inconsistent static
       // shapes), to look at what the wrapper reports for an accelerator failure
@@ -365,11 +427,20 @@ int main(int argc, char** argv) {
       int bf = e.block_frame(), sr = e.sample_rate();
       std::vector<float> in(bf), out(bf);
       for (int i = 0; i < bf; ++i) in[i] = 0.2f * std::sin(2 * M_PI * 220.0 * i / sr) + 0.05f * std::sin(2 * M_PI * 440.0 * i / sr);
+      // paced=true: one block per block period, idle in between, as in realtime use (back to
+      // back, the cores never clock down and the helper threads never go to sleep)
+      const bool paced = live.bool_or("paced", false);
+      const double period_ms = 1000.0 * bf / sr;
       int warm = 3, n = static_cast<int>(live.num_or("iters", 20));
       for (int i = 0; i < warm; ++i) e.process_block(in.data(), out.data());
       double sum[8] = {0}, worst = 0;
       for (int i = 0; i < n; ++i) {
+        auto t0 = Clock::now();
         e.process_block(in.data(), out.data());
+        if (paced) {
+          double rest = period_ms - ms_since(t0);
+          if (rest > 0) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(rest * 1000)));
+        }
         BlockStats s = e.stats();
         double v[8] = {s.total_ms, s.hubert_ms, s.f0_ms, s.index_ms, s.enc_ms, s.flow_ms, s.dec_ms, s.post_ms};
         for (int k = 0; k < 8; ++k) sum[k] += v[k];

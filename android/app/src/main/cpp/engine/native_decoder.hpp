@@ -7,8 +7,10 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "conv_kernels.hpp"
 #include "json.hpp"
 
 namespace rvc {
@@ -24,6 +26,8 @@ class NativeDecoder {
   bool fp16() const { return fp16_; }
   int upp() const { return upp_; }
   int in_channels() const { return cin_; }
+  // Kernel thread ids of the worker threads (scheduler hints).
+  const std::vector<int>& thread_ids() const;
   // z: [in_channels][T] (row-major), har: [T*upp]; out: [T*upp]
   void run(const float* z, int T, const float* har, float* out);
 
@@ -49,13 +53,16 @@ class NativeDecoder {
   std::unique_ptr<ThreadPool> pool_;
 
   // scratch
-  std::vector<float> fbuf_[5];
-  std::vector<uint16_t> hbuf_;
-  std::vector<float> abuf32_;
+  std::vector<float> fbuf_[3];  // fp32: stage input xn, resblock residual, sum over resblocks
+  std::vector<float> abuf_;     // three conv-input buffers (fp16 or float elements)
+  std::vector<float> tmp_;
+  size_t buf_need_ = 0;                 // elements per buffer
+  std::pair<int, int> alayout_[3] = {};  // rows x columns each conv-input buffer is zero-padded for
 
   void pack(Conv& c, const std::vector<float>& w, int Co, int Ci, int K, const std::vector<int>& kidx,
             const std::vector<int>& off, const float* bias);
-  void conv(const Conv& c, const void* x, int ldx, int T, float* y, int ldy, bool accumulate);
+  // a: where the input comes from and what happens to the result (weights are filled in)
+  void conv(const Conv& c, ConvArgs a);
 };
 
 }  // namespace rvc

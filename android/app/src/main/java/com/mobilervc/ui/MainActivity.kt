@@ -112,6 +112,7 @@ import com.mobilervc.engine.AudioMode
 import com.mobilervc.engine.Backend
 import com.mobilervc.engine.Converter
 import com.mobilervc.engine.RvcController
+import com.mobilervc.engine.Settings
 import com.mobilervc.service.VoiceService
 import com.mobilervc.shizuku.RootBridge
 import com.mobilervc.shizuku.ShellBridge
@@ -534,8 +535,8 @@ private fun PerformanceSection() {
             SelectField(Backend.of(s.decBackend).label, Backend.entries.filter { avail(it) }.map { it.id to it.label },
                 Modifier.weight(1f)) { id -> c.update { it.copy(decBackend = id) } }
         }
-        val big = c.device?.optJSONArray("big_cores")?.length() ?: 4
-        ParamSlider("CPU 线程", s.threads.toFloat(), 0f..8f, 7, if (s.threads == 0) "自动 $big" else "${s.threads}") { v -> c.update { it.copy(threads = v.roundToInt()) } }
+        val auto = Settings.autoThreads(c.device?.optJSONArray("big_cores")?.length() ?: 0)
+        ParamSlider("CPU 线程", s.threads.toFloat(), 0f..8f, 7, if (s.threads == 0) "自动 $auto" else "${s.threads}") { v -> c.update { it.copy(threads = v.roundToInt()) } }
         SwitchRow("FP16 半精度", "原生 NEON / GPU / NPU", s.fp16) { v -> c.update { it.copy(fp16 = v) } }
         SwitchRow("NSF 相位跨块连续", "实验功能", s.phaseLock) { v -> c.update { it.copy(phaseLock = v) } }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -5,10 +5,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <future>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "common.hpp"
+#include "thread_pool.hpp"
 
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
@@ -192,6 +195,48 @@ static void prune_cache(const std::string& dir, const std::string& keep, uint64_
   }
 }
 
+// ---------------------------------------------------------------- intra-op threads
+struct OnnxModel::Threads {
+  std::vector<int> affinity;
+  mutable std::mutex mu;
+  std::vector<int> tids;
+
+  static OrtCustomThreadHandle create(void* self, OrtThreadWorkerFn fn, void* param) {
+    auto* th = static_cast<Threads*>(self);
+    // `th` is only used while the session is being created: ONNX Runtime starts all threads
+    // of a pool at once, and start() below returns only after the thread has registered
+    return reinterpret_cast<OrtCustomThreadHandle>(new std::thread(start(th, fn, param)));
+  }
+  static void join(OrtCustomThreadHandle h) {
+    auto* t = reinterpret_cast<std::thread*>(const_cast<void*>(static_cast<const void*>(h)));
+    if (t->joinable()) t->join();
+    delete t;
+  }
+
+ private:
+  static std::thread start(Threads* th, OrtThreadWorkerFn fn, void* param) {
+    std::promise<void> up;
+    std::future<void> registered = up.get_future();
+    std::thread t([th, fn, param, up = std::move(up)]() mutable {
+      setup_compute_thread(th->affinity, "rvc-ort");
+      {
+        std::lock_guard<std::mutex> lk(th->mu);
+        th->tids.push_back(current_tid());
+      }
+      up.set_value();  // `th` is not touched after this
+      fn(param);
+    });
+    registered.wait();
+    return t;
+  }
+};
+
+std::vector<int> OnnxModel::thread_ids() const {
+  if (!threads_) return {};
+  std::lock_guard<std::mutex> lk(threads_->mu);
+  return threads_->tids;
+}
+
 OnnxModel::OnnxModel(const std::string& path, const BackendConfig& cfg,
                      const std::vector<std::pair<std::string, int64_t>>& free_dims, const std::string& tag,
                      const std::string& cache_salt, bool cpu_fallback) {
@@ -252,22 +297,23 @@ void OnnxModel::create(const std::string& path, const BackendConfig& cfg,
   so.SetInterOpNumThreads(1);
   so.SetIntraOpNumThreads(std::max(1, cfg.threads));
   if (!cfg.mem_arena) so.DisableCpuMemArena();
-  so.AddConfigEntry("session.intra_op.allow_spinning", cfg.spinning ? "1" : "0");
-  if (!cfg.affinity.empty() && cfg.threads > 1 && cfg.backend != Backend::XNNPACK) {
-    // thread 0 is the caller; every pool thread may run on any of the chosen (big) cores
-    std::string cores;
-    for (int c : cfg.affinity) {
-      if (!cores.empty()) cores += ",";
-      cores += std::to_string(c + 1);  // ORT processor ids are 1-based
-    }
-    std::string aff;
-    for (int i = 1; i < cfg.threads; ++i) {
-      if (!aff.empty()) aff += ";";
-      aff += cores;
-    }
-    so.AddConfigEntry("session.intra_op_thread_affinities", aff.c_str());
-  }
+  // On an accelerator the pool only serves the few nodes left on the CPU: spinning there
+  // would burn the big cores (and the thermal budget the GPU shares) for the whole run.
+  const bool on_cpu = cfg.backend == Backend::CPU || cfg.backend == Backend::NATIVE;
+  so.AddConfigEntry("session.intra_op.allow_spinning", cfg.spinning && on_cpu ? "1" : "0");
+  // Spin while a Run() is in progress, sleep as soon as it returns. Left spinning (ORT's
+  // default: for milliseconds), this session's threads would fight the next stage's threads
+  // for the same cores; the stages of a block follow each other immediately.
+  so.AddConfigEntry("session.force_spinning_stop", "1");
+  // thread 0 is the caller; every pool thread may run on any of the chosen (big) cores
+  auto threads = std::make_shared<Threads>();
+  threads->affinity = cfg.affinity;
+  so.SetCustomCreateThreadFn(&Threads::create);
+  so.SetCustomThreadCreationOptions(threads.get());
+  so.SetCustomJoinThreadFn(&Threads::join);
   for (auto& fd : free_dims) so.AddFreeDimensionOverrideByName(fd.first.c_str(), fd.second);
+  // developer aid: RVC_ORT_PROFILE=<dir> writes ONNX Runtime's per-node timings there
+  if (const char* prof = getenv("RVC_ORT_PROFILE")) so.EnableProfiling(join_path(prof, sanitize(tag)).c_str());
 
   std::string load_path = path;
   switch (cfg.backend) {
@@ -337,7 +383,9 @@ void OnnxModel::create(const std::string& path, const BackendConfig& cfg,
       break;
     }
   }
+  // (a session this replaces is destroyed, its threads joined, before its Threads goes)
   session_.reset(new Ort::Session(env, load_path.c_str(), so));
+  threads_ = std::move(threads);
 }
 
 std::vector<Ort::Value> OnnxModel::run(const std::vector<const char*>& in_names, const std::vector<Ort::Value>& inputs,

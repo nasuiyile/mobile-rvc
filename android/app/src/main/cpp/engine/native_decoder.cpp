@@ -224,24 +224,23 @@ void NativeDecoder::pack(Conv& c, const std::vector<float>& w, int Co, int Ci, i
   }
 }
 
-void NativeDecoder::conv(const Conv& c, const void* x, int ldx, int T, float* y, int ldy, bool accumulate) {
-  ConvArgs a;
+const std::vector<int>& NativeDecoder::thread_ids() const { return pool_->thread_ids(); }
+
+void NativeDecoder::conv(const Conv& c, ConvArgs a) {
   a.Co = c.Co;
   a.Ci = c.Ci;
   a.ntaps = c.ntaps;
   a.off = c.off.data();
   a.w = fp16_ ? static_cast<const void*>(c.w16.data()) : static_cast<const void*>(c.w32.data());
   a.bias = c.bias.data();
-  a.x = x;
-  a.ldx = ldx;
-  a.T = T;
-  a.y = y;
-  a.ldy = ldy;
-  a.accumulate = accumulate;
   if (fp16_) conv_f16(a, *pool_);
   else conv_f32(a, *pool_);
 }
 
+// Every activation that a convolution reads lives in one of three conv-input buffers (fp16
+// for the fp16 kernel), written by the convolution before it together with its leaky ReLU.
+// fp32 copies exist only where a residual needs them: the stage input xn, the running
+// residual r of one resblock, and the sum xs over the resblocks.
 void NativeDecoder::run(const float* z, int T, const float* har, float* out) {
   // buffer sizing: largest channels x row stride over all stages
   size_t need = static_cast<size_t>(std::max(cin_, conv_pre_.Co)) * ld_for(T);
@@ -255,125 +254,176 @@ void NativeDecoder::run(const float* z, int T, const float* har, float* out) {
     }
     need = std::max(need, static_cast<size_t>(kConvCoTile) * ld_for(L));
   }
-  for (auto& b : fbuf_)
-    if (b.size() < need) b.assign(need, 0.f);
-  if (fp16_) {
-    if (hbuf_.size() < 2 * need) hbuf_.assign(2 * need, 0);
-  } else if (abuf32_.size() < 2 * need) {
-    abuf32_.assign(2 * need, 0.f);
+  const size_t es = fp16_ ? 2 : 4;
+  if (need > buf_need_) {
+    for (auto& b : fbuf_) b.assign(need, 0.f);
+    abuf_.assign((3 * need * es + 3) / 4, 0.f);
+    buf_need_ = need;
+    for (auto& l : alayout_) l = {0, 0};
   }
   ThreadPool& pool = *pool_;
-  const size_t es = fp16_ ? 2 : 4;
-  uint8_t* abase[2] = {fp16_ ? reinterpret_cast<uint8_t*>(hbuf_.data()) : reinterpret_cast<uint8_t*>(abuf32_.data()),
-                       fp16_ ? reinterpret_cast<uint8_t*>(hbuf_.data() + need)
-                             : reinterpret_cast<uint8_t*>(abuf32_.data() + need)};
-  // conv-input view: column 0 of row 0
-  auto A = [&](int i) -> void* { return abase[i] + kMargin * es; };
-  auto F = [&](int i) -> float* { return fbuf_[i].data() + kMargin; };
+  uint8_t* const abase = reinterpret_cast<uint8_t*>(abuf_.data());
+  // conv-input view i: column 0 of row 0
+  auto A = [&](int i) -> void* { return abase + (static_cast<size_t>(i) * buf_need_ + kMargin) * es; };
+  float* const XN = fbuf_[0].data();
+  float* const R = fbuf_[1].data();
+  float* const XS = fbuf_[2].data();
 
-  // write rows of a conv input: dst[c][0..L) = act(src[c][t]), zero margins
-  auto make_input = [&](int dst, const float* src, int lds, int C, int L, float slope) {
-    int ld = ld_for(L);
-    pool.parallel_for(C, [&](int c) {
-      thread_local std::vector<float> tmp;
-      if (tmp.size() < static_cast<size_t>(L)) tmp.resize(static_cast<size_t>(L));
-      const float* s = src + static_cast<ptrdiff_t>(c) * lds;
-      for (int t = 0; t < L; ++t) {
-        float v = s[t];
-        tmp[t] = v < 0 ? v * slope : v;
-      }
-      uint8_t* row = abase[dst] + static_cast<size_t>(c) * ld * es;
+  // Conv-input buffer i is about to hold C rows of L columns: the margins and the columns a
+  // tile may leave beyond L must read as zeros (the convolutions' padding). They stay zero
+  // while the buffer keeps this layout, since convolutions only write columns [0, L) and
+  // zeros up to the end of their last tile.
+  auto prep = [&](int i, int C, int L) {
+    if (alayout_[i].first == C && alayout_[i].second == L) return;
+    alayout_[i] = {C, L};
+    const int ld = ld_for(L);
+    uint8_t* base = abase + static_cast<size_t>(i) * buf_need_ * es;
+    for (int c = 0; c < C; ++c) {
+      uint8_t* row = base + static_cast<size_t>(c) * ld * es;
       memset(row, 0, kMargin * es);
-      size_t tail = static_cast<size_t>(ld - kMargin - L);
+      memset(row + static_cast<size_t>(kMargin + L) * es, 0, static_cast<size_t>(ld - kMargin - L) * es);
+    }
+  };
+  // rows of plain float data (z, the harmonic source) as a conv input: row c = src(c)[t * stride]
+  auto load = [&](int i, int C, int L, int stride, const std::function<const float*(int)>& src) {
+    prep(i, C, L);
+    const int ld = ld_for(L);
+    tmp_.resize(static_cast<size_t>(L));
+    for (int c = 0; c < C; ++c) {
+      const float* s = src(c);
+      void* row = static_cast<uint8_t*>(A(i)) + static_cast<size_t>(c) * ld * es;
       if (fp16_) {
-        uint16_t* r = reinterpret_cast<uint16_t*>(row) + kMargin;
-        f32_to_f16(tmp.data(), r, L);
-        memset(r + L, 0, tail * 2);
+        const float* p = s;
+        if (stride != 1) {
+          for (int t = 0; t < L; ++t) tmp_[t] = s[static_cast<size_t>(t) * stride];
+          p = tmp_.data();
+        }
+        f32_to_f16(p, static_cast<uint16_t*>(row), L);
       } else {
-        float* r = reinterpret_cast<float*>(row) + kMargin;
-        memcpy(r, tmp.data(), sizeof(float) * L);
-        memset(r + L, 0, tail * 4);
+        float* r = static_cast<float*>(row);
+        for (int t = 0; t < L; ++t) r[t] = s[static_cast<size_t>(t) * stride];
       }
-    });
+    }
+  };
+  // a conv from input buffer `in` (row stride ldx) over T outputs; the rest is set by the caller
+  auto args = [&](int in, int ldx, int Tn) {
+    ConvArgs a;
+    a.x = A(in);
+    a.ldx = ldx;
+    a.T = Tn;
+    return a;
   };
 
-  // conv_pre(z) (+ cond(g) folded in bias)
+  // conv_pre(z) (+ cond(g) folded in its bias) -> leaky_relu: input of the first stage
   int L = T;
-  make_input(0, z, T, cin_, L, 1.f);
-  int x = 0;  // index of fp32 buffer holding the current activation
-  conv(conv_pre_, A(0), ld_for(L), L, F(x), ld_for(L), false);
+  load(0, cin_, L, 1, [&](int c) { return z + static_cast<size_t>(c) * T; });
+  int p = 1;  // conv-input buffer holding the current stage's input
+  {
+    ConvArgs a = args(0, ld_for(L), L);
+    prep(p, conv_pre_.Co, L);
+    a.a = A(p);
+    a.lda = ld_for(L);
+    a.slope = 0.1f;
+    conv(conv_pre_, a);
+  }
 
-  for (auto& st : stages_) {
+  for (size_t si = 0; si < stages_.size(); ++si) {
+    Stage& st = stages_[si];
     const int Lo = L * st.rate, ldi = ld_for(L), ldo = ld_for(Lo);
-    const int xn = (x + 1) % 5, r = (x + 2) % 5, b = (x + 3) % 5, tmp = (x + 4) % 5;
-    // leaky_relu -> transposed conv (polyphase) -> interleave
-    make_input(0, F(x), ldi, st.cin, L, 0.1f);
+    const int q = (p + 1) % 3, S = (p + 2) % 3;
+    // transposed conv: one conv per output phase, written interleaved
     for (int ph = 0; ph < st.rate; ++ph) {
-      conv(st.phases[ph], A(0), ldi, L, F(tmp), ldi, false);
-      float* dst = F(xn);
-      const float* src = F(tmp);
-      pool.parallel_for(st.cout, [&](int c) {
-        const float* s = src + static_cast<size_t>(c) * ldi;
-        float* d = dst + static_cast<size_t>(c) * ldo + ph;
-        for (int m = 0; m < L; ++m) d[static_cast<size_t>(m) * st.rate] = s[m];
-      });
+      ConvArgs a = args(p, ldi, L);
+      a.y = XN + ph;
+      a.ldy = ldo;
+      a.ystride = st.rate;
+      conv(st.phases[ph], a);
     }
-    // + noise_conv(har): har as noise_s polyphase channels
+    // xn += noise_conv(har), har as noise_s polyphase channels; S = leaky_relu(xn) is the
+    // first input of every resblock
+    load(q, st.noise_s, Lo, st.noise_s, [&](int ph) { return har + ph; });
     {
-      const int s = st.noise_s;
-      std::vector<float> poly(static_cast<size_t>(s) * Lo);
-      for (int m = 0; m < Lo; ++m)
-        for (int ph = 0; ph < s; ++ph) poly[static_cast<size_t>(ph) * Lo + m] = har[static_cast<size_t>(m) * s + ph];
-      make_input(1, poly.data(), Lo, s, Lo, 1.f);
-      conv(st.noise, A(1), ldo, Lo, F(xn), ldo, true);
+      ConvArgs a = args(q, ldo, Lo);
+      a.prev = XN;
+      a.ldprev = ldo;
+      a.y = XN;
+      a.ldy = ldo;
+      prep(S, st.cout, Lo);
+      a.a = A(S);
+      a.lda = ldo;
+      a.slope = 0.1f;
+      conv(st.noise, a);
     }
-    // resblocks; xs accumulates in buffer x (previous activation is dead now)
-    make_input(1, F(xn), ldo, st.cout, Lo, 0.1f);  // shared first input of every resblock
-    const size_t plane = static_cast<size_t>(st.cout) * ldo;
+    // resblocks. The stage input is dead: its buffer and the harmonic source's are scratch.
+    const bool last_stage = si + 1 == stages_.size();
+    int next = p;
     for (int j = 0; j < num_kernels_; ++j) {
       auto& convs = st.res[j];
-      float* R = F(r);
-      memcpy(R - kMargin, F(xn) - kMargin, plane * sizeof(float));
-      if (resblock1_) {
-        for (size_t m = 0; m + 1 < convs.size(); m += 2) {
-          if (m > 0) make_input(0, R, ldo, st.cout, Lo, 0.1f);
-          conv(convs[m], m == 0 ? A(1) : A(0), ldo, Lo, F(b), ldo, false);
-          make_input(0, F(b), ldo, st.cout, Lo, 0.1f);
-          conv(convs[m + 1], A(0), ldo, Lo, R, ldo, true);
+      const bool last_j = j + 1 == num_kernels_;
+      const size_t per = resblock1_ ? 2 : 1, blocks = convs.size() / per;
+      int in = S;  // conv-input buffer holding leaky_relu(current residual)
+      for (size_t m = 0; m < blocks; ++m) {
+        if (resblock1_) {
+          // xt = c1(leaky_relu(x)): only its activation is needed
+          const int u = in == p ? q : p;
+          ConvArgs a = args(in, ldo, Lo);
+          prep(u, st.cout, Lo);
+          a.a = A(u);
+          a.lda = ldo;
+          a.slope = 0.1f;
+          conv(convs[m * per], a);
+          in = u;
         }
-      } else {
-        for (size_t m = 0; m < convs.size(); ++m) {
-          if (m > 0) make_input(0, R, ldo, st.cout, Lo, 0.1f);
-          conv(convs[m], m == 0 ? A(1) : A(0), ldo, Lo, R, ldo, true);
+        // x = c(leaky_relu(.)) + x
+        ConvArgs a = args(in, ldo, Lo);
+        a.prev = m == 0 ? XN : R;
+        a.ldprev = ldo;
+        const int o = in == p ? q : p;
+        if (m + 1 < blocks) {
+          a.y = R;
+          a.ldy = ldo;
+          prep(o, st.cout, Lo);
+          a.a = A(o);
+          a.lda = ldo;
+          a.slope = 0.1f;
+          in = o;
+        } else {
+          // the resblock's output joins the sum; the last one also finishes the stage:
+          // xs / num_kernels -> leaky_relu -> input of the next stage (or of conv_post)
+          if (j > 0) {
+            a.add = XS;
+            a.ldadd = ldo;
+          }
+          if (!last_j) {
+            a.y = XS;
+            a.ldy = ldo;
+          } else {
+            prep(o, st.cout, Lo);
+            a.a = A(o);
+            a.lda = ldo;
+            a.scale = 1.f / num_kernels_;
+            a.slope = last_stage ? 0.01f : 0.1f;
+            next = o;
+          }
         }
-      }
-      float* XS = F(x);
-      if (j == 0) memcpy(XS - kMargin, R - kMargin, plane * sizeof(float));
-      else {
-        pool.parallel_for(st.cout, [&](int c) {
-          float* d = XS + static_cast<size_t>(c) * ldo;
-          const float* sr = R + static_cast<size_t>(c) * ldo;
-          for (int t = 0; t < Lo; ++t) d[t] += sr[t];
-        });
+        conv(convs[m * per + per - 1], a);
       }
     }
-    {
-      float inv = 1.f / num_kernels_;
-      float* XS = F(x);
-      pool.parallel_for(st.cout, [&](int c) {
-        float* d = XS + static_cast<size_t>(c) * ldo;
-        for (int t = 0; t < Lo; ++t) d[t] *= inv;
-      });
-    }
+    p = next;
     L = Lo;
   }
-  // leaky_relu(0.01) -> conv_post -> tanh
-  const int ld = ld_for(L);
-  make_input(0, F(x), ld, stages_.back().cout, L, 0.01f);
-  int y = (x + 1) % 5;
-  conv(conv_post_, A(0), ld, L, F(y), ld, false);
-  const float* yp = F(y);
-  for (int t = 0; t < L; ++t) out[t] = std::tanh(yp[t]);
+  // conv_post -> tanh
+  {
+    ConvArgs a = args(p, ld_for(L), L);
+    a.y = R;
+    a.ldy = ld_for(L);
+    conv(conv_post_, a);
+  }
+  const int chunk = 2048;
+  pool.parallel_for((L + chunk - 1) / chunk, [&](int i) {
+    const int t1 = std::min(L, (i + 1) * chunk);
+    for (int t = i * chunk; t < t1; ++t) out[t] = std::tanh(R[t]);
+  });
 }
 
 }  // namespace rvc
