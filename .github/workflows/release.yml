@@ -1,7 +1,13 @@
-# Builds both APK variants and publishes them as a GitHub Release.
+# Builds the four APK variants and publishes them as a GitHub Release.
 #
-#   standard  通用版（CPU / WebGPU / NNAPI / XNNPACK）   com.mobilervc
-#   qnn       骁龙 NPU 版（内置 QNN HTP 运行库）          com.mobilervc.qnn
+#   standard       通用版（CPU / WebGPU / NNAPI / XNNPACK）   com.mobilervc
+#   qnn            骁龙 NPU 版（内置 QNN HTP 运行库）          com.mobilervc.qnn
+#   standard-lite  通用版的精简包                              com.mobilervc
+#   qnn-lite       骁龙 NPU 版的精简包                         com.mobilervc.qnn
+#
+# The lite APKs leave out HuBERT's and FCPE's weights (~233 MB); on first start the app
+# downloads the original checkpoints from public ModelScope / PyPI mirrors and rebuilds them
+# (assets/weights.json, written by tools/rvc_mobile/weight_sources.py).
 #
 # Trigger: push any tag. The tag must equal versionName in android/app/build.gradle.kts,
 # with or without a leading "v" (versionName "0.1.4" -> tag v0.1.4 or 0.1.4).
@@ -115,15 +121,20 @@ jobs:
           RVC_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           RVC_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           RVC_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon --stacktrace :app:assembleStandardRelease :app:assembleQnnRelease
+        run: >-
+          ./gradlew --no-daemon --stacktrace
+          :app:assembleStandardFullRelease :app:assembleQnnFullRelease
+          :app:assembleStandardLiteRelease :app:assembleQnnLiteRelease
 
       - name: Collect APKs
         run: |
           v=${{ steps.ver.outputs.name }}
           out=android/app/build/outputs/apk
           mkdir -p dist
-          cp "$out"/standard/release/*.apk "dist/mobile-rvc-$v-standard.apk"
-          cp "$out"/qnn/release/*.apk "dist/mobile-rvc-$v-qnn.apk"
+          cp "$out"/standardFull/release/*.apk "dist/mobile-rvc-$v-standard.apk"
+          cp "$out"/qnnFull/release/*.apk "dist/mobile-rvc-$v-qnn.apk"
+          cp "$out"/standardLite/release/*.apk "dist/mobile-rvc-$v-standard-lite.apk"
+          cp "$out"/qnnLite/release/*.apk "dist/mobile-rvc-$v-qnn-lite.apk"
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
           ls -lh dist
 
@@ -159,8 +170,11 @@ jobs:
           |---|---|
           | \`mobile-rvc-$VERSION-standard.apk\` | 通用版：CPU / GPU（WebGPU）/ NNAPI，所有 arm64 手机 |
           | \`mobile-rvc-$VERSION-qnn.apk\` | 骁龙 NPU 版：额外内置 QNN HTP 运行库，只对骁龙机型有用 |
+          | \`mobile-rvc-$VERSION-standard-lite.apk\` | 通用版精简包：不含基础模型，首次打开时一键下载（约 233 MB） |
+          | \`mobile-rvc-$VERSION-qnn-lite.apk\` | 骁龙 NPU 版精简包：同上 |
 
-          两个版本包名不同（\`com.mobilervc\` / \`com.mobilervc.qnn\`），可以同时安装。校验值见 \`SHA256SUMS.txt\`。
+          通用版和骁龙版包名不同（\`com.mobilervc\` / \`com.mobilervc.qnn\`），可以同时安装。精简包和同类完整包是同一个应用，可以互相覆盖安装，已下载的模型会保留。
+          精简包的基础模型（HuBERT、FCPE）从魔搭社区等国内可直连的公开镜像下载，支持断点续传，下载后校验，和完整包里的文件完全相同。校验值见 \`SHA256SUMS.txt\`。
           EOF
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then

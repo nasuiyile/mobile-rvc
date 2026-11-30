@@ -110,6 +110,7 @@ import com.mobilervc.BuildConfig
 import com.mobilervc.engine.AppTab
 import com.mobilervc.engine.AudioMode
 import com.mobilervc.engine.Backend
+import com.mobilervc.engine.BaseModelInstaller
 import com.mobilervc.engine.Converter
 import com.mobilervc.engine.RmvpeInstaller
 import com.mobilervc.engine.RvcController
@@ -231,11 +232,17 @@ private fun Screen() {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (!c.assetsReady && c.installProgress == null) {
+                // lite APKs: the weights listed in weights.json are still to be downloaded
+                val need = remember(c.assetsReady, BaseModelInstaller.running) { BaseModelInstaller.need() }
                 Panel {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("缺少基础模型", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Caption("用 tools/build_assets.sh 生成后重新打包 APK，或导入基础模型包 (.zip)。")
-                        SmallButton("导入基础模型包", filled = true) { basePack.launch(arrayOf("application/zip", "*/*")) }
+                        if (need != null || BaseModelInstaller.busy) {
+                            BaseModelDownload(need) { basePack.launch(arrayOf("application/zip", "*/*")) }
+                        } else {
+                            Text("缺少基础模型", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Caption("用 tools/build_assets.sh 生成后重新打包 APK，或导入基础模型包 (.zip)。")
+                            SmallButton("导入基础模型包", filled = true) { basePack.launch(arrayOf("application/zip", "*/*")) }
+                        }
                     }
                 }
             }
@@ -658,6 +665,48 @@ private fun TabBar() {
     }
 }
 
+/** The lite APKs' one-click download of HuBERT and FCPE (the card goes away once they are built). */
+@Composable
+private fun BaseModelDownload(need: BaseModelInstaller.Need?, onImport: () -> Unit) {
+    Text("下载基础模型", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+    val total = need?.total ?: 0L
+    Caption("精简版不含基础模型（${need?.labels?.joinToString(" 和 ") ?: "HuBERT 和 FCPE"}，共 %.0f MB）。".format(total / 1e6) +
+        "点一下就会从魔搭社区下载（国内可直接下载，中断后可以接着下），装好后和完整版用起来完全一样。")
+    if (!BaseModelInstaller.running) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val resume = (need?.partial ?: 0L) > 0
+            SmallButton(if (resume) "继续下载（已下 %.0f MB）".format(need!!.partial / 1e6) else "一键下载（%.0f MB）".format(total / 1e6), filled = true) {
+                BaseModelInstaller.download()
+            }
+            TextButton(onClick = onImport) { Text("导入模型包") }
+        }
+        return
+    }
+    // the files download at the same time: one line each
+    BaseModelInstaller.items.forEach { (label, item) ->
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            when (item) {
+                is BaseModelInstaller.Item.Downloading -> {
+                    LinearProgressIndicator(progress = { if (item.total > 0) (item.done.toFloat() / item.total).coerceIn(0f, 1f) else 0f },
+                        modifier = Modifier.fillMaxWidth().height(3.dp))
+                    Caption(if (item.source.isEmpty()) "$label：连接中…"
+                        else "%s：从%s下载  %.0f / %.0f MB".format(label, item.source, item.done / 1e6, item.total / 1e6))
+                }
+                BaseModelInstaller.Item.Building -> {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
+                    Caption("$label：校验并安装…")
+                }
+                BaseModelInstaller.Item.Done -> Caption("$label：已完成")
+                is BaseModelInstaller.Item.Failed -> Caption(item.reason)
+            }
+        }
+    }
+    Row {
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = { BaseModelInstaller.cancel() }) { Text("暂停") }
+    }
+}
+
 // ---------------------------------------------------------------------------- pitch method
 private fun f0Methods() = listOf(
     "fcpe" to "FCPE（默认，快且准）",
@@ -696,7 +745,8 @@ private fun RmvpeRow() {
         is RmvpeInstaller.State.Absent -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val resume = st.partial > 0
             Caption(if (resume) "已下载 %.0f / %.0f MB".format(st.partial / 1e6, RmvpeInstaller.SIZE / 1e6) else st.reason, Modifier.weight(1f))
-            SmallButton(if (resume) "继续下载" else "下载（181 MB）", filled = true, enabled = RvcController.assetsReady) { RmvpeInstaller.download() }
+            // also while a lite APK's base models download: it needs only the graph template
+            SmallButton(if (resume) "继续下载" else "下载（181 MB）", filled = true, enabled = RmvpeInstaller.canInstall) { RmvpeInstaller.download() }
         }
         is RmvpeInstaller.State.Downloading -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             LinearProgressIndicator(progress = { (st.done.toFloat() / st.total).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().height(3.dp))

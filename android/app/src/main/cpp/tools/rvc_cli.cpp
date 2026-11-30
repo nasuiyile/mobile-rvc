@@ -7,6 +7,7 @@
 //                   (the app's offline conversion, RVC vc_single: decode, convert, encode; Android only)
 //   rvc_cli probe   <media file>
 //   rvc_cli rmvpe_install <assets> <rmvpe.pt> <dir>      (the app's RMVPE install from RVC's rmvpe.pt)
+//   rvc_cli build_weights <weights.json> <path in it> <checkpoint> <out>   (the lite APKs' base weights)
 //   rvc_cli f0      <assets> <fcpe|pm|harvest|rmvpe> <in.f32> <out.f32> [rmvpe_dir] [threads]
 //                   (offline pitch of raw 16 kHz float samples: Hz per 10 ms frame, as get_f0 before
 //                   the unvoiced fill; PM/Harvest with the offline parameters)
@@ -117,6 +118,17 @@ int main(int argc, char** argv) {
     if (cmd == "providers") {
       for (auto& p : available_providers()) printf("%s\n", p.c_str());
       return 0;
+    }
+    if (cmd == "build_weights" && argc >= 6) {
+      const Json w = Json::parse(read_file(argv[2]));
+      auto t = Clock::now();
+      for (auto& f : w["files"].items())
+        if (f["path"].str() == argv[3]) {
+          build_weight_file(f, argv[4], argv[5]);
+          printf("{\"ms\": %.0f}\n", ms_since(t));
+          return 0;
+        }
+      throw Error(std::string("not in weights.json: ") + argv[3]);
     }
     if (cmd == "rmvpe_install" && argc >= 5) {
       auto t = Clock::now();

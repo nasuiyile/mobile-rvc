@@ -64,6 +64,7 @@ object RvcController {
         device = runCatching { JSONObject(Native.deviceInfo()) }.getOrNull()
         models = store.list()
         RmvpeInstaller.init(app)
+        BaseModelInstaller.init(app)
         worker.execute { installAssets() }
         Converter.init(app)
     }
@@ -103,7 +104,13 @@ object RvcController {
         }
         assetsReady = AssetInstaller.isReady(app)
         if (assetsReady && handle == 0L) handle = Native.create(AssetInstaller.baseDir(app).absolutePath)
-        if (assetsReady) RmvpeInstaller.refresh()
+        RmvpeInstaller.refresh()
+    }
+
+    /** [BaseModelInstaller] built the lite APK's missing weights. */
+    internal fun baseModelsInstalled() = worker.execute {
+        installAssets()
+        if (assetsReady) message = "基础模型已下载，可以开始使用了"
     }
 
     fun importBasePack(open: () -> java.io.InputStream) = worker.execute {

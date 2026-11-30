@@ -12,6 +12,7 @@
   - **虚拟麦克风（Shizuku 或 Root）**：拦截其他应用（微信、QQ、Discord、游戏等）的录音，换成变声后的声音。
   - **文件转换**：把歌曲、录音或视频里的声音整段变声，导出 WAV 或 M4A。可以在 App 里选文件，也可以在其他应用里对音频选「用其他应用打开 / 分享」→「用 rvc手机版 变声」。
 - 计算后端：CPU（自研 NEON fp16 声码器 + ONNX Runtime）、GPU（ORT WebGPU/Vulkan）、NPU（骁龙 HTP / QNN，`qnn` 变体）、NNAPI。
+- **四个安装包**：通用版 / 骁龙 NPU 版，各有完整包和精简包。精简包（通用版约 27 MB，骁龙版约 86 MB）不含 HuBERT 和 FCPE 的权重，首次打开时点「一键下载」（共 233 MB）：从魔搭社区上 RVC 原版 `hubert_base` 和 torchfcpe 的 `fcpe_c_v001.pt` 的公开副本下载（FCPE 还可以从清华 / 阿里云 PyPI 镜像的 torchfcpe 安装包里取），国内直连、断点续传、SHA-256 校验，然后在手机上生成权重文件，生成结果和完整包里的逐字节相同。之后的使用和完整包一样；精简包和同类完整包是同一个应用，可以互相覆盖安装。
 
 ## 截图
 
@@ -162,19 +163,21 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 PYTHON=.venv/bin/python ./build_assets.sh
 ```
 
-编译 APK。通用版（CPU / WebGPU / NNAPI / XNNPACK）：
+编译 APK。通用版（CPU / WebGPU / NNAPI / XNNPACK）完整包：
 
 ```bash
-cd ../android && ./gradlew :app:assembleStandardRelease
+cd ../android && ./gradlew :app:assembleStandardFullRelease
 ```
 
-骁龙 NPU 版：
+骁龙 NPU 版完整包：
 
 ```bash
-./gradlew :app:assembleQnnRelease
+./gradlew :app:assembleQnnFullRelease
 ```
 
-不打包模型的 APK 也能装。之后在 App 里导入基础模型包（`MAKE_ZIP=1 ./build_assets.sh` 会生成 `build/apk_assets/rvc_base_pack.zip`）。
+精简包把任务名里的 `Full` 换成 `Lite`（`assembleStandardLiteRelease` / `assembleQnnLiteRelease`）。精简包同样需要先生成基础模型：它打包除 `hubert/contentvec.bin`、`fcpe/fcpe.bin` 以外的文件，以及描述怎样从公开权重重建这两个文件的 `weights.json`（由 `tools/rvc_mobile/weight_sources.py` 生成，并逐字节核对过）。
+
+没有基础模型的 APK 也能装，之后在 App 里导入基础模型包（`MAKE_ZIP=1 ./build_assets.sh` 会生成 `build/apk_assets/rvc_base_pack.zip`）。
 
 ### 命令行工具（开发调试）
 

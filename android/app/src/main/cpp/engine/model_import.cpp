@@ -212,6 +212,62 @@ ImportResult import_rvc_model(const std::string& assets_dir, const std::string& 
   return ImportResult{out_dir, meta};
 }
 
+void build_weight_file(const Json& spec, const std::string& ckpt_path, const std::string& out_path) {
+  PthFile pth(ckpt_path);
+  const PyObj* sd = &pth.root();
+  if (spec.get("dict_path").is_array())
+    for (auto& k : spec["dict_path"].items()) {
+      sd = sd->get(k.str());
+      if (!sd) throw Error("checkpoint lacks " + k.str());
+    }
+  if (sd->kind != PyObj::Dict) throw Error("checkpoint: not a state dict");
+  const std::string tmp = out_path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) throw Error("cannot write " + tmp);
+  struct Closer {
+    FILE*& f;
+    ~Closer() { if (f) fclose(f); }
+  } closer{f};
+  const size_t size = static_cast<size_t>(spec["size"].i64());
+  size_t pos = 0;
+  const std::vector<char> zeros(4096, 0);
+  auto put = [&](const void* p, size_t nb) {
+    if (fwrite(p, 1, nb, f) != nb) throw Error("write failed (storage full?)");
+    pos += nb;
+  };
+  auto pad_to = [&](size_t off) {
+    while (pos < off) put(zeros.data(), std::min(zeros.size(), off - pos));
+  };
+  for (auto& t : spec["tensors"].items()) {
+    const std::string& key = t["key"].str();
+    const PyObj* v = sd->get(key);
+    if (!v || v->kind != PyObj::Tensor) throw Error("checkpoint lacks tensor " + key);
+    const Json& shp = t["shape"];
+    bool ok = shp.size() == v->tensor.shape.size();
+    for (size_t i = 0; ok && i < shp.size(); ++i) ok = shp[i].i64() == v->tensor.shape[i];
+    if (!ok) throw Error("checkpoint: unexpected shape of " + key);
+    const size_t off = static_cast<size_t>(t["offset"].i64()), nb = static_cast<size_t>(t["nbytes"].i64());
+    if (off < pos || off + nb > size) throw Error("bad weights.json entry " + key);
+    pad_to(off);
+    if (t["dtype"].str() == "f16") {
+      const std::vector<uint16_t> h = pth.tensor_f16(v->tensor);
+      if (h.size() * 2 != nb) throw Error("size mismatch: " + key);
+      put(h.data(), nb);
+    } else if (t["dtype"].str() == "f32") {
+      const std::vector<float> h = pth.tensor_f32(v->tensor);
+      if (h.size() * 4 != nb) throw Error("size mismatch: " + key);
+      put(h.data(), nb);
+    } else {
+      throw Error("unsupported dtype in weights.json: " + t["dtype"].str());
+    }
+  }
+  pad_to(size);
+  const int rc = fclose(f);
+  f = nullptr;
+  if (rc != 0) throw Error("write failed (storage full?)");
+  if (rename(tmp.c_str(), out_path.c_str()) != 0) throw Error("cannot write " + out_path);
+}
+
 Json attach_index(const std::string& model_dir, const std::string& index_path) {
   std::string mp = join_path(model_dir, "model.json");
   Json meta = Json::parse(read_file(mp));

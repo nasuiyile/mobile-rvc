@@ -1,3 +1,5 @@
+import javax.inject.Inject
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -33,7 +35,10 @@ android {
         }
     }
 
-    flavorDimensions += "accel"
+    // accel: standard / qnn. pack: full (base models inside the APK) / lite (the APK leaves out
+    // the two large weight files and builds them on first start from public checkpoints, see
+    // BaseModelInstaller). Same package per accel, so full and lite replace each other.
+    flavorDimensions += listOf("accel", "pack")
     productFlavors {
         create("standard") {
             dimension = "accel"
@@ -45,12 +50,18 @@ android {
             versionNameSuffix = "-qnn"
             externalNativeBuild { cmake { arguments += "-DORT_ROOT=${layout.buildDirectory.get().asFile}/ort/qnn" } }
         }
+        create("full") { dimension = "pack" }
+        create("lite") {
+            dimension = "pack"
+            versionNameSuffix = "-lite"
+        }
     }
 
     sourceSets {
-        getByName("main") {
+        getByName("full") {
             if (file(rvcAssetsDir).isDirectory) assets.srcDir(rvcAssetsDir)
         }
+        // lite: the same assets without the weight files (added per variant below)
     }
 
     // Release keystore from the environment (set by CI, see .github/workflows/release.yml).
@@ -104,6 +115,37 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+/** The base model assets without the weight files that the lite APKs build on first start. */
+abstract class LiteAssetsTask : DefaultTask() {
+    @get:InputFiles @get:Optional @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val source: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @get:Inject
+    abstract val fs: FileSystemOperations
+
+    @TaskAction
+    fun run() {
+        fs.sync {
+            if (source.isPresent) from(source) { exclude("rvc/hubert/contentvec.bin", "rvc/fcpe/fcpe.bin") }
+            into(outputDir)
+        }
+    }
+}
+
+val prepareLiteAssets = tasks.register<LiteAssetsTask>("prepareLiteAssets") {
+    if (file(rvcAssetsDir).isDirectory) source.set(file(rvcAssetsDir))
+    outputDir.set(layout.buildDirectory.dir("generated/liteAssets"))
+}
+
+androidComponents {
+    onVariants(selector().withFlavor("pack" to "lite")) { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(prepareLiteAssets, LiteAssetsTask::outputDir)
     }
 }
 

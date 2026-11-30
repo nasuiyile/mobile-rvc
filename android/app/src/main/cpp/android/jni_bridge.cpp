@@ -118,6 +118,16 @@ JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_installRmvpe(JNIEnv* 
   }
 }
 
+// One base weight file from its public checkpoint (spec: its entry in weights.json): {} or {"error"}.
+JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_buildWeights(JNIEnv* env, jclass, jstring spec, jstring ckpt, jstring out) {
+  try {
+    build_weight_file(Json::parse(str(env, spec)), str(env, ckpt), str(env, out));
+    return jstr(env, "{}");
+  } catch (const std::exception& e) {
+    return error(env, e);
+  }
+}
+
 // "" when dir holds a usable RMVPE, else why not.
 JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_rmvpeStatus(JNIEnv* env, jclass, jstring assets, jstring dir) {
   return jstr(env, prepare_rmvpe(join_path(str(env, assets), "rmvpe"), str(env, dir)));

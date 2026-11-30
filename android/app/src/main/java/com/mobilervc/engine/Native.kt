@@ -13,6 +13,8 @@ object Native {
     @JvmStatic external fun attachIndex(modelDir: String, index: String): String
     /** Builds the RMVPE pitch model in [dir] from RVC's rmvpe.pt (checked beforehand): "{}" or {"error"}. */
     @JvmStatic external fun installRmvpe(assetsDir: String, pt: String, dir: String): String
+    /** Writes [out] (contentvec.bin / fcpe.bin) from its public checkpoint; [specJson]: its weights.json entry. */
+    @JvmStatic external fun buildWeights(specJson: String, checkpoint: String, out: String): String
     /** "" when [dir] holds a usable RMVPE model, else the reason (shown to the user). */
     @JvmStatic external fun rmvpeStatus(assetsDir: String, dir: String): String
     @JvmStatic external fun load(handle: Long, modelDir: String, configJson: String): String

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the base model pack bundled into the APK:
-#   build/apk_assets/rvc/{hubert,fcpe,rmvpe,synth}   (rmvpe: graph template only; the app
-#   downloads RVC's rmvpe.pt and writes the weights itself)
+#   build/apk_assets/rvc/{hubert,fcpe,rmvpe,synth,weights.json}   (rmvpe: graph template only;
+#   the app downloads RVC's rmvpe.pt and writes the weights itself. weights.json: how the lite
+#   APKs, which leave out contentvec.bin and fcpe.bin, rebuild them from public checkpoints)
 # Usage: tools/build_assets.sh [out_dir]      (PYTHON=... to pick an interpreter)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,6 +25,8 @@ cd "$ROOT/tools"
 "$PY" -W ignore -m rvc_mobile.export_hubert --hubert "$HUBERT" --out "$TMP"
 "$PY" -W ignore -m rvc_mobile.export_fcpe --out "$TMP"
 "$PY" -W ignore -m rvc_mobile.export_rmvpe --out "$TMP"
+# how the lite APKs rebuild contentvec.bin / fcpe.bin from public checkpoints
+"$PY" -W ignore -m rvc_mobile.weight_sources --assets "$TMP" --hubert "$HUBERT"
 "$PY" -W ignore -m rvc_mobile.export_synth --out "$TMP"
 rm -rf "$OUT" && mv "$TMP" "$OUT"
 echo "[assets] done: $OUT ($(du -sh "$OUT" | cut -f1))"
