@@ -63,6 +63,7 @@ object RvcController {
         settings = Settings.load(app)
         device = runCatching { JSONObject(Native.deviceInfo()) }.getOrNull()
         models = store.list()
+        RmvpeInstaller.init(app)
         worker.execute { installAssets() }
         Converter.init(app)
     }
@@ -102,6 +103,7 @@ object RvcController {
         }
         assetsReady = AssetInstaller.isReady(app)
         if (assetsReady && handle == 0L) handle = Native.create(AssetInstaller.baseDir(app).absolutePath)
+        if (assetsReady) RmvpeInstaller.refresh()
     }
 
     fun importBasePack(open: () -> java.io.InputStream) = worker.execute {

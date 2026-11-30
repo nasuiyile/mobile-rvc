@@ -168,7 +168,7 @@ object Converter {
             RvcController.realtimeModelsUnloaded()  // the native side frees them for the offline models
             poll.start()
             val r = JSONObject(
-                Native.convertFile(handle, model.dir.absolutePath, s.offlineConfig(RvcController.device).toString(),
+                Native.convertFile(handle, model.dir.absolutePath, s.offlineConfig(app, RvcController.device).toString(),
                     s.offlineParams().toString(), inp.file.absolutePath, part.absolutePath, ext),
             )
             if (r.has("error")) {

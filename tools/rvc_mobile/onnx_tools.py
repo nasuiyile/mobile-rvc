@@ -28,15 +28,16 @@ ALIGN = 64
 
 
 def torch_export(module: torch.nn.Module, args: Tuple, input_names: List[str], output_names: List[str],
-                 dynamic_axes: Dict[str, Dict[int, str]]) -> onnx.ModelProto:
+                 dynamic_axes: Dict[str, Dict[int, str]], training=None) -> onnx.ModelProto:
     module.eval()
     buf = io.BytesIO()
+    extra = {} if training is None else {"training": training}
     with torch.no_grad():
         torch.onnx.export(
             module, args, buf,
             input_names=input_names, output_names=output_names, dynamic_axes=dynamic_axes,
             opset_version=OPSET, do_constant_folding=False, export_params=True,
-            keep_initializers_as_inputs=False, dynamo=False,
+            keep_initializers_as_inputs=False, dynamo=False, **extra,
         )
     return onnx.load_from_string(buf.getvalue())
 

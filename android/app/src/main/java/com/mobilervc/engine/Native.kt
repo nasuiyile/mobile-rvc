@@ -11,6 +11,10 @@ object Native {
     @JvmStatic external fun importModel(assetsDir: String, pth: String, index: String, outDir: String, name: String): String
     @JvmStatic external fun inspectModel(assetsDir: String, pth: String): String
     @JvmStatic external fun attachIndex(modelDir: String, index: String): String
+    /** Builds the RMVPE pitch model in [dir] from RVC's rmvpe.pt (checked beforehand): "{}" or {"error"}. */
+    @JvmStatic external fun installRmvpe(assetsDir: String, pt: String, dir: String): String
+    /** "" when [dir] holds a usable RMVPE model, else the reason (shown to the user). */
+    @JvmStatic external fun rmvpeStatus(assetsDir: String, dir: String): String
     @JvmStatic external fun load(handle: Long, modelDir: String, configJson: String): String
     @JvmStatic external fun start(handle: Long, optionsJson: String, captureFd: Int, playbackFd: Int): String
     @JvmStatic external fun stop(handle: Long)
@@ -28,7 +32,8 @@ object Native {
     @JvmStatic external fun probeAudio(path: String): String
     /**
      * Converts [input] into [output] ("wav" or "m4a"); blocks until done, cancelled ({"error":"cancelled"})
-     * or failed. cfg: {"threads","affinity","fp16","sid"}; params: pitch, index_rate, rms_mix_rate, protect.
+     * or failed. cfg: {"threads","affinity","fp16","sid","rmvpe_dir"}; params: pitch, index_rate, rms_mix_rate,
+     * protect, f0_method ("fcpe" | "pm" | "harvest" | "rmvpe").
      * Unloads the realtime models: [load] them again before starting realtime conversion.
      */
     @JvmStatic external fun convertFile(

@@ -6,6 +6,10 @@
 //   rvc_cli convert <assets> <model_dir> <in.(mp3|m4a|wav|...)> <out.(wav|m4a)> [k=v ...]
 //                   (the app's offline conversion, RVC vc_single: decode, convert, encode; Android only)
 //   rvc_cli probe   <media file>
+//   rvc_cli rmvpe_install <assets> <rmvpe.pt> <dir>      (the app's RMVPE install from RVC's rmvpe.pt)
+//   rvc_cli f0      <assets> <fcpe|pm|harvest|rmvpe> <in.f32> <out.f32> [rmvpe_dir] [threads]
+//                   (offline pitch of raw 16 kHz float samples: Hz per 10 ms frame, as get_f0 before
+//                   the unvoiced fill; PM/Harvest with the offline parameters)
 //   rvc_cli restest <from_hz> <to_hz> [samples]   (StreamResampler vs whole-signal resampling)
 //
 // k=v pairs override config keys or live params (pitch, formant, index_rate, rms_mix_rate,
@@ -21,6 +25,7 @@
 #include <vector>
 
 #include "../engine/common.hpp"
+#include "../engine/f0_models.hpp"
 #include "../engine/json.hpp"
 #include "../engine/model_import.hpp"
 #include "../engine/native_decoder.hpp"
@@ -49,17 +54,20 @@ static Json parse_value(const std::string& v) {
   return (end && *end == 0) ? Json(d) : Json(v);
 }
 
-// VmHWM of this process, MB (0 where /proc is missing)
-static double peak_rss_mb() {
+// VmHWM (peak) or VmRSS (now) of this process, MB (0 where /proc is missing)
+static double proc_status_mb(const char* key) {
   FILE* f = fopen("/proc/self/status", "r");
   if (!f) return 0;
   char line[256];
   double kb = 0;
+  const size_t n = strlen(key);
   while (fgets(line, sizeof(line), f))
-    if (strncmp(line, "VmHWM:", 6) == 0) kb = atof(line + 6);
+    if (strncmp(line, key, n) == 0) kb = atof(line + n);
   fclose(f);
   return kb / 1024.0;
 }
+static double peak_rss_mb() { return proc_status_mb("VmHWM:"); }
+static double rss_mb() { return proc_status_mb("VmRSS:"); }
 
 static Json parse_overrides(Json cfg, int argc, char** argv, int start, Json* live) {
   for (int i = start; i < argc; ++i) {
@@ -110,6 +118,54 @@ int main(int argc, char** argv) {
       for (auto& p : available_providers()) printf("%s\n", p.c_str());
       return 0;
     }
+    if (cmd == "rmvpe_install" && argc >= 5) {
+      auto t = Clock::now();
+      install_rmvpe(join_path(argv[2], "rmvpe"), argv[3], argv[4]);
+      const std::string why = prepare_rmvpe(join_path(argv[2], "rmvpe"), argv[4]);
+      printf("{\"ms\": %.0f, \"status\": \"%s\"}\n", ms_since(t), why.c_str());
+      return why.empty() ? 0 : 1;
+    }
+    if (cmd == "f0" && argc >= 6) {
+      const F0Method m = f0_method_from(argv[3]);
+      std::string raw = read_file(argv[4]);
+      std::vector<float> x(raw.size() / 4);
+      memcpy(x.data(), raw.data(), x.size() * 4);
+      BackendConfig cpu;
+      cpu.threads = argc >= 8 ? atoi(argv[7]) : 4;
+      auto t = Clock::now();
+      std::vector<float> f0;
+      if (m == F0Method::FCPE) {
+        FcpeModel fm(argv[2], cpu, 0, "cli_fcpe");
+        t = Clock::now();
+        f0 = fm.infer(x.data(), static_cast<int>(x.size()));
+      } else if (m == F0Method::RMVPE) {
+        const std::string dir = argc >= 7 ? argv[6] : "";
+        const std::string why = prepare_rmvpe(join_path(argv[2], "rmvpe"), dir);
+        if (!why.empty()) throw Error(why);
+        RmvpeModel rm(dir, cpu, 0, "cli_rmvpe");
+        t = Clock::now();
+        f0 = rm.infer_long(x.data(), static_cast<int>(x.size()));
+      } else {
+        std::vector<double> xd(x.begin(), x.end());
+        std::vector<double> f;
+        if (m == F0Method::PM) {
+          PitchAcParams pp;
+          pp.time_step = 0.01;
+          pp.voicing_threshold = 0.6;
+          pp.pitch_floor = 50;
+          pp.pitch_ceiling = 1100;
+          f = pitch_ac(xd.data(), xd.size(), 16000, pp);
+        } else {
+          f = harvest_f0_long(xd.data(), xd.size(), 16000, 50, 1100, 10, true);
+        }
+        f0.assign(f.begin(), f.end());
+      }
+      const double ms = ms_since(t);
+      write_file(argv[5], f0.data(), f0.size() * 4);
+      printf("{\"method\": \"%s\", \"frames\": %zu, \"ms\": %.1f, \"audio_s\": %.2f, \"rss_mb\": %.0f, \"peak_rss_mb\": %.0f}\n", argv[3],
+             f0.size(), ms, x.size() / 16000.0, rss_mb(), peak_rss_mb());
+      return 0;
+    }
     if (cmd == "import" && argc >= 6) {
       std::string idx = argv[4];
       auto r = import_rvc_model(argv[2], argv[3], idx == "-" ? "" : idx, argv[5], "cli");
@@ -152,8 +208,8 @@ int main(int argc, char** argv) {
     }
     if (cmd == "convert" && argc >= 6) {
       // the app's offline conversion (RVC vc_single): k=v sets OfflineParams (pitch, index_rate,
-      // rms_mix_rate, protect, deterministic, x_pad/x_query/x_center/x_max, dec_chunk) and
-      // threads / fp16 / sid
+      // rms_mix_rate, protect, f0_method, deterministic, x_pad/x_query/x_center/x_max, dec_chunk) and
+      // threads / fp16 / sid / rmvpe_dir
       Json pj = Json::object();
       for (int i = 6; i < argc; ++i) {
         std::string a = argv[i];
@@ -162,7 +218,8 @@ int main(int argc, char** argv) {
       }
       BackendConfig cpu;
       cpu.threads = static_cast<int>(pj.num_or("threads", 4));
-      OfflinePipeline pipe(argv[2], argv[3], cpu, pj.bool_or("fp16", true), static_cast<int>(pj.num_or("sid", 0)));
+      OfflinePipeline pipe(argv[2], argv[3], cpu, pj.bool_or("fp16", true), static_cast<int>(pj.num_or("sid", 0)),
+                           pj.str_or("rmvpe_dir", ""));
       std::string out = argv[5];
       std::string fmt = out.size() > 4 && out.substr(out.size() - 4) == ".m4a" ? "m4a" : "wav";
       OfflineProgress prog;

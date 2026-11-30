@@ -12,6 +12,7 @@
 
 #include "../engine/common.hpp"
 #include "../engine/conv_kernels.hpp"
+#include "../engine/f0_models.hpp"
 #include "../engine/model_import.hpp"
 #include "../engine/ort_model.hpp"
 #include "../engine/offline.hpp"
@@ -103,6 +104,23 @@ JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_inspectModel(JNIEnv* 
   } catch (const std::exception& e) {
     return error(env, e);
   }
+}
+
+// RMVPE from RVC's rmvpe.pt (already downloaded and checked): {} or {"error"}.
+JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_installRmvpe(JNIEnv* env, jclass, jstring assets, jstring pt, jstring dir) {
+  try {
+    install_rmvpe(join_path(str(env, assets), "rmvpe"), str(env, pt), str(env, dir));
+    const std::string why = prepare_rmvpe(join_path(str(env, assets), "rmvpe"), str(env, dir));
+    if (!why.empty()) throw Error(why);
+    return jstr(env, "{}");
+  } catch (const std::exception& e) {
+    return error(env, e);
+  }
+}
+
+// "" when dir holds a usable RMVPE, else why not.
+JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_rmvpeStatus(JNIEnv* env, jclass, jstring assets, jstring dir) {
+  return jstr(env, prepare_rmvpe(join_path(str(env, assets), "rmvpe"), str(env, dir)));
 }
 
 JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_load(JNIEnv* env, jclass, jlong h, jstring model_dir, jstring cfg) {
@@ -232,7 +250,7 @@ JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_probeAudio(JNIEnv* en
 }
 
 // RVC's offline inference of a media file. Blocks for the whole conversion; progress and
-// cancel come from other threads. cfg: {"threads", "affinity", "fp16", "sid"}; params: OfflineParams.
+// cancel come from other threads. cfg: {"threads", "affinity", "fp16", "sid", "rmvpe_dir"}; params: OfflineParams.
 JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_convertFile(JNIEnv* env, jclass, jlong h, jstring model_dir, jstring cfg,
                                                                        jstring params, jstring in, jstring out, jstring format) {
   Handle* hd = H(h);
@@ -259,7 +277,8 @@ JNIEXPORT jstring JNICALL Java_com_mobilervc_engine_Native_convertFile(JNIEnv* e
       cpu.threads = static_cast<int>(c.num_or("threads", 4));
       if (c.get("affinity").is_array())
         for (auto& v : c["affinity"].items()) cpu.affinity.push_back(v.i32());
-      hd->pipe.reset(new OfflinePipeline(hd->assets, dir, cpu, c.bool_or("fp16", true), static_cast<int>(c.num_or("sid", 0))));
+      hd->pipe.reset(new OfflinePipeline(hd->assets, dir, cpu, c.bool_or("fp16", true), static_cast<int>(c.num_or("sid", 0)),
+                                         c.str_or("rmvpe_dir", "")));
       hd->pipe_key = key;
     }
     Json r = convert_file(*hd->pipe, OfflineParams::from_json(Json::parse(str(env, params))), str(env, in), str(env, out),

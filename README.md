@@ -1,11 +1,12 @@
-# Mobile RVC：Android 实时变声（FCPE）
+# Mobile RVC：Android 实时变声
 
-在 Android 手机上运行 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的实时变声和音频文件变声。实时部分对应原版 `realtime_gui.py`，文件转换对应 WebUI 的「模型推理」（`infer/vc/pipeline.py`），音高算法固定为 FCPE：
+在 Android 手机上运行 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的实时变声和音频文件变声。实时部分对应原版 `realtime_gui.py`，文件转换对应 WebUI 的「模型推理」（`infer/vc/pipeline.py`），音高算法可选 FCPE（默认）、PM、Harvest、RMVPE：
 
 - **直接导入原版 RVC 模型**：WebUI 导出的 `weights/*.pth`，加上可选的 `added_*.index`。手机上完成转换，不需要电脑。
 - 支持 v1/v2、32k/40k/48k 全部标准结构，以及多说话人模型。
 - **在线模型库**：「导入 .pth」→「打开在线模型库」，搜索并浏览魔搭社区（modelscope.cn，国内可直接访问）上的 RVC 模型，点「下载」自动下载 .pth 和对应索引并导入。
 - 参数和原版界面一致：响应阈值、音调、性别因子（共振峰）、Index Rate、响度因子、采样长度、淡入淡出、额外推理时长、输入降噪、输出降噪、输入监听/输出变声。
+- **音高算法**（实时在「延迟与性能」，文件转换在「转换参数」，分别设置）：FCPE 默认；PM 几乎不占 CPU，适合跑不动 FCPE 的手机；Harvest 为 WORLD 原版算法；RMVPE 最准，模型（RVC 原版 `rmvpe.pt`，181 MB）不打包进安装包，选中后点「下载」从魔搭社区的公开镜像下载（国内直连，断点续传，SHA-256 校验），失败时依次换镜像，最后用 HuggingFace。
 - 三种工作模式，对应界面最上方的三个标签
   - **本地监听**：麦克风 → 变声 → 耳机（AAudio 低延迟）。
   - **虚拟麦克风（Shizuku 或 Root）**：拦截其他应用（微信、QQ、Discord、游戏等）的录音，换成变声后的声音。
@@ -30,7 +31,8 @@
 ```
 麦克风 48k ─► [阈值门限] ─► [输入降噪] ─► 重采样 16k ─┬─► HuBERT/ContentVec (v1: 9层+proj / v2: 12层)
                                                       │        └─► 索引检索 (IVF-Flat, 1/d² 加权)
-                                                      └─► FCPE (STFT 原生, 网络 ONNX) ─► 音高缓存
+                                                      └─► 音高: FCPE / RMVPE (前端原生, 网络 ONNX)
+                                                                或 PM / Harvest (原生) ─► 音高缓存
   enc_p ─► z_p = m + e^logs·ε·0.66666 ─► flow⁻¹ ─► NSF 正弦源(原生) ─► NSF-HiFiGAN 声码器
   ─► [共振峰重采样] ─► 重采样 48k ─► [输出降噪] ─► 响度混合 ─► SOLA 拼接 ─► 输出
 ```
@@ -105,6 +107,10 @@ C++ 引擎（`android/app/src/main/cpp/engine/rvc_engine.cpp`）逐行移植自 
 | ONNX 合成器 vs RVC PyTorch（enc_p / flow / dec，多种长度） | 相对误差 ≤1.2e-5 |
 | ONNX HuBERT vs Transformers（v1 / v2） | 相对误差 ≤4e-5 |
 | ONNX FCPE vs torchfcpe | 最大 0.012 音分，清浊判断完全一致 |
+| C++ PM vs parselmouth `to_pitch_ac`（离线 / 实时窗口，含噪声、扫频、静音） | 约 3.5 万帧，清浊判断完全一致，最大 0.0005 音分 |
+| C++ Harvest / StoneMask vs pyworld | 逐位相同（30 秒以上的文件分段计算以限制内存，2 万帧里少数几段 80 ms 清浊不同，音高差 < 0.1 音分） |
+| RMVPE（原生 log-mel + ONNX + 原生解码）vs RVC `infer_from_audio` | 清浊判断完全一致，最大 0.001 音分；30 秒以上分段计算，1 分钟里约 2 帧清浊不同 |
+| 手机上由 `rmvpe.pt` 生成的权重文件 vs Python 导出 | 逐字节相同 |
 | C++ 导入器 vs Python（weights.bin / index.bin） | 逐字节相同 |
 | C++ 实时引擎 vs RVC 原版实时（默认参数） | SNR 80.6 dB |
 | 同上，开启索引 0.6 + 升调 4 + 共振峰 2 + 门限 -45 + 响度 0.3 | SNR 78.3 dB |
@@ -231,4 +237,4 @@ build/                   生成物（已忽略）
 
 ## 许可
 
-本项目以 [MIT 许可](LICENSE) 发布。代码参考并移植自 RVC-Project/Retrieval-based-Voice-Conversion-WebUI、CNChTu/FCPE（torchfcpe）、TorchGate（均为 MIT）；依赖 ONNX Runtime（MIT）、Shizuku API（Apache-2.0）、HiddenApiBypass（Apache-2.0）。上游版权声明与许可全文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目以 [MIT 许可](LICENSE) 发布。代码参考并移植自 RVC-Project/Retrieval-based-Voice-Conversion-WebUI、CNChTu/FCPE（torchfcpe）、TorchGate（均为 MIT）；内含 WORLD 的 Harvest / StoneMask（修改版 BSD）；PM 按 Boersma (1993) 的算法独立实现，不含 Praat 代码；依赖 ONNX Runtime（MIT）、Shizuku API（Apache-2.0）、HiddenApiBypass（Apache-2.0）。上游版权声明与许可全文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

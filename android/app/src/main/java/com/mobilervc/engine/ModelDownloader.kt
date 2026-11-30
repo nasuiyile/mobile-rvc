@@ -13,8 +13,12 @@ import java.util.zip.ZipFile
 object ModelDownloader {
     class Cancelled : IOException("已取消")
 
-    /** Opens [url] following redirects (CDNs chain several, across hosts); throws on non-200. */
-    fun open(url: String, timeoutMs: Int = 20_000): HttpURLConnection {
+    /**
+     * Opens [url] following redirects (CDNs chain several, across hosts); throws on non-200.
+     * [from] > 0 asks for the rest of the file from that byte on: the answer is then 206 (the rest)
+     * or 200 (the server ignored the range: the whole file).
+     */
+    fun open(url: String, timeoutMs: Int = 20_000, from: Long = 0): HttpURLConnection {
         var target = URL(url)
         repeat(10) {
             val conn = (target.openConnection() as HttpURLConnection).apply {
@@ -22,6 +26,7 @@ object ModelDownloader {
                 readTimeout = 60_000
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "mobile-rvc")
+                if (from > 0) setRequestProperty("Range", "bytes=$from-")
             }
             val code = conn.responseCode
             if (code in 300..399) {
@@ -31,7 +36,7 @@ object ModelDownloader {
                 if (target.protocol != "https" && target.protocol != "http") throw IOException("不支持的地址: $target")
                 return@repeat
             }
-            if (code != 200) {
+            if (code != 200 && !(from > 0 && code == 206)) {
                 conn.disconnect()
                 throw IOException(
                     when (code) {

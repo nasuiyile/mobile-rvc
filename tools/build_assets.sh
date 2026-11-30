@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the base model pack bundled into the APK:
-#   build/apk_assets/rvc/{hubert,fcpe,synth}
+#   build/apk_assets/rvc/{hubert,fcpe,rmvpe,synth}   (rmvpe: graph template only; the app
+#   downloads RVC's rmvpe.pt and writes the weights itself)
 # Usage: tools/build_assets.sh [out_dir]      (PYTHON=... to pick an interpreter)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,6 +23,7 @@ rm -rf "$TMP" && mkdir -p "$TMP"
 cd "$ROOT/tools"
 "$PY" -W ignore -m rvc_mobile.export_hubert --hubert "$HUBERT" --out "$TMP"
 "$PY" -W ignore -m rvc_mobile.export_fcpe --out "$TMP"
+"$PY" -W ignore -m rvc_mobile.export_rmvpe --out "$TMP"
 "$PY" -W ignore -m rvc_mobile.export_synth --out "$TMP"
 rm -rf "$OUT" && mv "$TMP" "$OUT"
 echo "[assets] done: $OUT ($(du -sh "$OUT" | cut -f1))"

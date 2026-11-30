@@ -7,6 +7,7 @@
 #include <numeric>
 
 #include "common.hpp"
+#include "f0_models.hpp"
 #include "ivf_index.hpp"
 #include "native_decoder.hpp"
 #include "rvc_engine.hpp"
@@ -77,6 +78,7 @@ OfflineParams OfflineParams::from_json(const Json& j) {
   p.index_rate = static_cast<float>(j.num_or("index_rate", p.index_rate));
   p.rms_mix_rate = static_cast<float>(j.num_or("rms_mix_rate", p.rms_mix_rate));
   p.protect = static_cast<float>(j.num_or("protect", p.protect));
+  p.f0_method = f0_method_from(j.str_or("f0_method", f0_method_name(p.f0_method)));
   p.deterministic = j.bool_or("deterministic", p.deterministic);
   p.x_pad = static_cast<int>(j.num_or("x_pad", p.x_pad));
   p.x_query = static_cast<int>(j.num_or("x_query", p.x_query));
@@ -190,12 +192,14 @@ void interp_unvoiced(std::vector<float>& f0) {
 }  // namespace
 
 // ------------------------------------------------------------------ OfflinePipeline
-OfflinePipeline::OfflinePipeline(const std::string& assets, const std::string& model_dir, const BackendConfig& cpu_in, bool fp16, int sid)
-    : model_dir_(model_dir) {
+OfflinePipeline::OfflinePipeline(const std::string& assets, const std::string& model_dir, const BackendConfig& cpu_in, bool fp16, int sid,
+                                 const std::string& rmvpe_dir)
+    : model_dir_(model_dir), assets_(assets), rmvpe_dir_(rmvpe_dir) {
   const auto t0 = Clock::now();
   BackendConfig cpu = cpu_in;
   cpu.backend = Backend::CPU;
   cpu.mem_arena = false;  // every segment has another length
+  cpu_ = cpu;
   meta_ = Json::parse(read_file(join_path(model_dir, "model.json")));
   refresh_model_graphs(assets, model_dir, meta_);
   tgt_sr_ = meta_["tgt_sr"].i32();
@@ -215,10 +219,6 @@ OfflinePipeline::OfflinePipeline(const std::string& assets, const std::string& m
   const std::string hdir = join_path(assets, "hubert");
   hubert_.reset(new OnnxModel(join_path(hdir, hman["graphs"][phone_dim_ == 256 ? "hubert_v1" : "hubert_v2"]["fp32"].str()), cpu, {},
                               "offline_hubert_" + std::to_string(phone_dim_)));
-  const Json fman = Json::parse(read_file(join_path(assets, "fcpe/manifest.json")));
-  for (auto& v : fman["cent_table"].items()) cent_table_.push_back(static_cast<float>(v.num()));
-  fcpe_f0_min_ = static_cast<float>(fman["f0_min"].num());
-  fcpe_.reset(new OnnxModel(join_path(assets, "fcpe/" + fman["graph"].str()), cpu, {}, "offline_fcpe"));
   const Json& g = meta_["graphs"];
   const std::string tmpl = meta_["template"].str();
   enc_.reset(new OnnxModel(join_path(model_dir, g["enc"].str()), cpu, {}, "offline_" + tmpl + "_enc"));
@@ -243,37 +243,11 @@ Json OfflinePipeline::info() const {
   Json be = Json::object();
   be.set("hubert", hubert_->backend_used());
   be.set("dec", native_dec_ ? (native_dec_->fp16() ? "native_fp16" : "native_fp32") : dec_->backend_used());
+  if (fcpe_) be.set("fcpe", fcpe_->session().backend_used());
+  if (rmvpe_) be.set("rmvpe", rmvpe_->session().backend_used());
   j.set("backends", be);
   j.set("load_ms", load_ms_);
   return j;
-}
-
-// infer/fcpe.py FCPEInfer.infer(sr=16000, decoder_mode="local_argmax", threshold=0.006):
-// frames = n / 160 + 1. Same decoding as RvcEngine::run_fcpe.
-std::vector<float> OfflinePipeline::fcpe(const float* x, int n) {
-  std::vector<float> mag;
-  stft_.process(x, n, mag);
-  const int T = stft_.frames(n), nb = stft_.bins();
-  std::vector<Ort::Value> in;
-  in.push_back(make_tensor<float>(mag.data(), mag.size(), {1, T, nb}));
-  auto out = fcpe_->run({"mag"}, in, {"latent"});
-  const float* lat = out[0].GetTensorData<float>();
-  const int C = static_cast<int>(out[0].GetTensorTypeAndShapeInfo().GetShape()[2]);
-  std::vector<float> f0(static_cast<size_t>(T));
-  for (int t = 0; t < T; ++t) {
-    const float* y = lat + static_cast<size_t>(t) * C;
-    const int imax = static_cast<int>(std::max_element(y, y + C) - y);
-    const float conf = y[imax];
-    float num = 0, den = 0;
-    for (int k = imax - 4; k <= imax + 4; ++k) {
-      const int kk = std::max(0, std::min(C - 1, k));
-      num += cent_table_[kk] * y[kk];
-      den += y[kk];
-    }
-    const float v = conf > 0.006f ? 10.f * std::pow(2.f, (num / den) / 1200.f) : 0.f;
-    f0[t] = v < fcpe_f0_min_ ? 0.f : v;
-  }
-  return f0;
 }
 
 // The whole file in one call, as RVC does, up to 5 minutes (~0.8 MB per second of audio).
@@ -281,16 +255,54 @@ std::vector<float> OfflinePipeline::fcpe(const float* x, int n) {
 // with it): only longer files go in 2-minute pieces that see 10 s on either side.
 std::vector<float> OfflinePipeline::fcpe_long(const float* x, int n) {
   const int hop = 160, total = n / hop + 1;
-  if (total <= 30000) return fcpe(x, n);
+  if (total <= 30000) return fcpe_->infer(x, n);
   const int core = 12000, ctx = 1000;
   std::vector<float> f0(static_cast<size_t>(total));
   for (int c0 = 0; c0 < total; c0 += core) {
     const int c1 = std::min(total, c0 + core), a = std::max(0, c0 - ctx);
     const int end = c1 + ctx >= total ? n : (c1 + ctx) * hop;
-    std::vector<float> part = fcpe(x + static_cast<size_t>(a) * hop, end - a * hop);
+    std::vector<float> part = fcpe_->infer(x + static_cast<size_t>(a) * hop, end - a * hop);
     std::copy(part.begin() + (c0 - a), part.begin() + (c1 - a), f0.begin() + c0);
   }
   return f0;
+}
+
+std::vector<float> OfflinePipeline::get_f0(F0Method m, const std::vector<double>& x, const std::vector<float>& pad, int64_t t_pad,
+                                           int64_t p_len) {
+  const int64_t N = static_cast<int64_t>(x.size()), Np = static_cast<int64_t>(pad.size());
+  // the network for this method (and only that one: they are large)
+  if (m == F0Method::FCPE && !fcpe_) {
+    rmvpe_.reset();
+    fcpe_.reset(new FcpeModel(assets_, cpu_, 0, "offline_fcpe"));
+  } else if (m == F0Method::RMVPE && !rmvpe_) {
+    const std::string why = prepare_rmvpe(join_path(assets_, "rmvpe"), rmvpe_dir_);
+    if (!why.empty()) throw Error(why);
+    fcpe_.reset();
+    rmvpe_.reset(new RmvpeModel(rmvpe_dir_, cpu_, 0, "offline_rmvpe"));
+  }
+  if (m == F0Method::FCPE) return fcpe_long(pad.data(), static_cast<int>(Np));
+  if (m == F0Method::RMVPE) return rmvpe_->infer_long(pad.data(), static_cast<int>(Np), 0.03f);
+  // PM and Harvest see the padded audio in double precision, as numpy hands it to them
+  std::vector<double> xd(static_cast<size_t>(Np));
+  for (int64_t i = 0; i < Np; ++i) xd[i] = x[reflect(i - t_pad, N)];
+  std::vector<double> f;
+  if (m == F0Method::PM) {
+    // parselmouth to_pitch_ac(time_step 0.01, voicing 0.6, 50..1100 Hz), centred in p_len frames
+    PitchAcParams pp;
+    pp.time_step = 0.01;
+    pp.voicing_threshold = 0.6;
+    pp.pitch_floor = 50;
+    pp.pitch_ceiling = 1100;
+    const std::vector<double> raw = pitch_ac(xd.data(), xd.size(), 16000, pp);
+    const int64_t len = static_cast<int64_t>(raw.size()), lead = std::max<int64_t>(0, (p_len - len + 1) / 2);
+    f.assign(static_cast<size_t>(std::max(p_len, len + lead)), 0.0);
+    std::copy(raw.begin(), raw.end(), f.begin() + lead);
+  } else {
+    // cache_harvest_f0: harvest(50..1100 Hz, 10 ms) + stonemask, then medfilt 3 (filter_radius 3)
+    f = harvest_f0_long(xd.data(), xd.size(), 16000, 50.0, 1100.0, 10.0, true);
+    medfilt3(f);
+  }
+  return std::vector<float>(f.begin(), f.end());
 }
 
 void OfflinePipeline::make_har(const float* f0, int L, bool det, float* har) {
@@ -483,13 +495,13 @@ OfflineResult OfflinePipeline::run(std::vector<float> audio, const OfflineParams
   }
   check();
 
-  // t_pad of reflection on either side; FCPE over all of it
+  // t_pad of reflection on either side; the pitch over all of it
   const int64_t Np = N + 2 * t_pad;
   std::vector<float> pad(static_cast<size_t>(Np));
   for (int64_t i = 0; i < Np; ++i) pad[i] = static_cast<float>(x[reflect(i - t_pad, N)]);
   const int64_t p_len_all = Np / window;
   progress(0.02);
-  std::vector<float> f0 = fcpe_long(pad.data(), static_cast<int>(Np));
+  std::vector<float> f0 = get_f0(p.f0_method, x, pad, t_pad, p_len_all);
   check();
   // get_f0: fill unvoiced frames, shift, coarse pitch (1..255 on the mel scale)
   interp_unvoiced(f0);

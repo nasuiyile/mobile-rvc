@@ -22,6 +22,8 @@ add_library(rvc_engine STATIC
   engine/conv_f32.cpp
   engine/conv_f16.cpp
   engine/dsp.cpp
+  engine/f0.cpp
+  engine/f0_models.cpp
   engine/ivf_index.cpp
   engine/model_import.cpp
   engine/native_decoder.cpp
@@ -29,8 +31,17 @@ add_library(rvc_engine STATIC
   engine/offline.cpp
   engine/ort_model.cpp
   engine/pth_reader.cpp
-  engine/rvc_engine.cpp)
+  engine/rvc_engine.cpp
+  # WORLD (Harvest, StoneMask), modified BSD: third_party/world/LICENSE.txt
+  third_party/world/common.cpp
+  third_party/world/fft.cpp
+  third_party/world/harvest.cpp
+  third_party/world/matlabfunctions.cpp
+  third_party/world/stonemask.cpp)
 target_compile_options(rvc_engine PRIVATE ${RVC_OPT})
+target_include_directories(rvc_engine PRIVATE third_party/world)
+set_source_files_properties(third_party/world/common.cpp third_party/world/fft.cpp third_party/world/harvest.cpp
+  third_party/world/matlabfunctions.cpp third_party/world/stonemask.cpp PROPERTIES COMPILE_OPTIONS "-w")
 if(ANDROID_ABI STREQUAL "arm64-v8a")
   # fp16 kernels are only executed after a runtime HWCAP check
   set_source_files_properties(engine/conv_f16.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+fp16")

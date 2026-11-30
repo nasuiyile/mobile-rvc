@@ -111,6 +111,7 @@ import com.mobilervc.engine.AppTab
 import com.mobilervc.engine.AudioMode
 import com.mobilervc.engine.Backend
 import com.mobilervc.engine.Converter
+import com.mobilervc.engine.RmvpeInstaller
 import com.mobilervc.engine.RvcController
 import com.mobilervc.engine.Settings
 import com.mobilervc.service.VoiceService
@@ -309,7 +310,7 @@ private fun TopBar() {
             Row(Modifier.fillMaxWidth().height(48.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("rvc手机版", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.width(8.dp))
-                Tag("FCPE")
+                Tag(f0Short(if (c.settings.tab == AppTab.CONVERT) c.settings.convF0Method else c.settings.f0Method))
                 Spacer(Modifier.weight(1f))
                 MoreInfoMenu()
             }
@@ -435,8 +436,9 @@ private fun StatusStrip() {
             Column(Modifier.padding(start = 16.dp, top = 4.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text("算法延迟 %.0f ms".format(st?.optJSONObject("engine")?.optDouble("latency_ms") ?: 0.0), style = small)
                 st?.optJSONObject("stages")?.let {
-                    Text("HuBERT %.0f · FCPE %.0f · 索引 %.0f · 编码 %.0f · 流 %.0f · 声码器 %.0f ms".format(
-                        it.optDouble("hubert"), it.optDouble("f0"), it.optDouble("index"), it.optDouble("enc"), it.optDouble("flow"), it.optDouble("dec")),
+                    val f0name = f0Short(st?.optJSONObject("engine")?.optString("f0_method") ?: c.settings.f0Method)
+                    Text("HuBERT %.0f · %s %.0f · 索引 %.0f · 编码 %.0f · 流 %.0f · 声码器 %.0f ms".format(
+                        it.optDouble("hubert"), f0name, it.optDouble("f0"), it.optDouble("index"), it.optDouble("enc"), it.optDouble("flow"), it.optDouble("dec")),
                         style = small, color = dim)
                 }
                 Text("后端 ${backendSummary(st?.optJSONObject("engine")?.optJSONObject("backends"))}", style = small, color = dim)
@@ -519,9 +521,11 @@ private fun PerformanceSection() {
         Backend.NNAPI -> "NnapiExecutionProvider" in providers
         Backend.QNN_HTP, Backend.QNN_GPU -> "QNNExecutionProvider" in providers
     }
-    Section("perf", "延迟与性能", summary = "采样 %.2f s · %s + %s".format(s.blockTime, Backend.of(s.hubertBackend).short, Backend.of(s.decBackend).short),
+    Section("perf", "延迟与性能", summary = "采样 %.2f s · %s · %s + %s".format(s.blockTime, f0Short(s.f0Method),
+        Backend.of(s.hubertBackend).short, Backend.of(s.decBackend).short),
         defaultOpen = false) {
         Caption("这一组在重新开始后生效。采样长度越小延迟越低，但必须大于每块的推理时间。")
+        F0MethodField(s.f0Method) { id -> c.update { it.copy(f0Method = id) } }
         ParamSlider("采样长度", s.blockTime, 0.1f..1.0f, 89, "%.2f s".format(s.blockTime)) { v -> c.update { it.copy(blockTime = (v * 100).roundToInt() / 100f) } }
         ParamSlider("淡入淡出", s.crossfadeTime, 0.01f..0.15f, 13, "%.2f s".format(s.crossfadeTime)) { v -> c.update { it.copy(crossfadeTime = (v * 100).roundToInt() / 100f) } }
         ParamSlider("额外推理", s.extraTime, 0.05f..3.0f, 58, "%.2f s".format(s.extraTime)) { v -> c.update { it.copy(extraTime = (v * 100).roundToInt() / 100f) } }
@@ -654,6 +658,65 @@ private fun TabBar() {
     }
 }
 
+// ---------------------------------------------------------------------------- pitch method
+private fun f0Methods() = listOf(
+    "fcpe" to "FCPE（默认，快且准）",
+    "pm" to "PM（最省电，怕噪音）",
+    "harvest" to "Harvest（较慢）",
+    "rmvpe" to if (RmvpeInstaller.ready) "RMVPE（最准）" else "RMVPE（最准，需下载）",
+)
+
+private fun f0Short(id: String) = when (id) {
+    "pm" -> "PM"
+    "harvest" -> "Harvest"
+    "rmvpe" -> "RMVPE"
+    else -> "FCPE"
+}
+
+/** RVC's 音高算法 choice, with the RMVPE download when that one is picked. */
+@Composable
+private fun F0MethodField(value: String, onSelect: (String) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Label("音高算法")
+        val methods = f0Methods()
+        SelectField(methods.firstOrNull { it.first == value }?.second ?: value, methods, Modifier.weight(1f), onSelect = onSelect)
+    }
+    if (value == "rmvpe" || RmvpeInstaller.busy) RmvpeRow()
+    Explain("音高算法说明",
+        "FCPE：默认，又快又准。\n" +
+            "PM：几乎不占 CPU 和内存，适合跑不动 FCPE 的手机；环境嘈杂时音高容易跳错。\n" +
+            "Harvest：传统算法，安静环境下稳定，但比 FCPE 慢好几倍，转换长文件时更明显。\n" +
+            "RMVPE：最准、抗噪最好，但计算量约为 FCPE 的 5 倍，加载时多占约 0.4–0.8 GB 内存，建议高端手机使用。" +
+            "模型 181 MB 不在安装包里，需要在线下载一次（来自魔搭社区，国内可直接下载，中断后可接着下）。")
+}
+
+@Composable
+private fun RmvpeRow() {
+    when (val st = RmvpeInstaller.state) {
+        is RmvpeInstaller.State.Absent -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val resume = st.partial > 0
+            Caption(if (resume) "已下载 %.0f / %.0f MB".format(st.partial / 1e6, RmvpeInstaller.SIZE / 1e6) else st.reason, Modifier.weight(1f))
+            SmallButton(if (resume) "继续下载" else "下载（181 MB）", filled = true, enabled = RvcController.assetsReady) { RmvpeInstaller.download() }
+        }
+        is RmvpeInstaller.State.Downloading -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            LinearProgressIndicator(progress = { (st.done.toFloat() / st.total).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().height(3.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Caption("从%s下载 RMVPE  %.0f / %.0f MB".format(st.source, st.done / 1e6, st.total / 1e6), Modifier.weight(1f))
+                TextButton(onClick = { RmvpeInstaller.cancel() }) { Text("暂停") }
+            }
+        }
+        RmvpeInstaller.State.Verifying, RmvpeInstaller.State.Installing -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
+            Caption(if (st == RmvpeInstaller.State.Verifying) "校验文件…" else "安装 RMVPE…")
+        }
+        RmvpeInstaller.State.Ready -> Row(verticalAlignment = Alignment.CenterVertically) {
+            Caption("RMVPE 已下载（181 MB）", Modifier.weight(1f))
+            TextButton(onClick = { RmvpeInstaller.delete() }, enabled = !RvcController.running && !Converter.converting,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("删除") }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------- file conversion
 @Composable
 private fun ConvertInputSection() {
@@ -692,6 +755,7 @@ private fun ConvertParamsSection() {
     val s = c.settings
     Section("cparams", "转换参数", summary = "变调 %+d · 检索 %.2f · %s".format(s.convPitch, s.convIndexRate, s.convFormat.uppercase())) {
         ParamSlider("变调", s.convPitch.toFloat(), -24f..24f, 47, "%+d".format(s.convPitch)) { v -> c.update { it.copy(convPitch = v.roundToInt()) } }
+        F0MethodField(s.convF0Method) { id -> c.update { it.copy(convF0Method = id) } }
         ParamSlider("检索占比", s.convIndexRate, 0f..1f, 99, "%.2f".format(s.convIndexRate)) { v -> c.update { it.copy(convIndexRate = v) } }
         ParamSlider("音量融合", s.convRmsMix, 0f..1f, 99, "%.2f".format(s.convRmsMix)) { v -> c.update { it.copy(convRmsMix = v) } }
         ParamSlider("保护清辅音", s.convProtect, 0f..0.5f, 49, if (s.convProtect >= 0.5f) "关" else "%.2f".format(s.convProtect)) { v ->
@@ -706,7 +770,7 @@ private fun ConvertParamsSection() {
             }
         }
         Explain("参数说明",
-            "和 RVC WebUI「模型推理」一样处理整段音频（音高算法 FCPE），默认值也相同。\n" +
+            "和 RVC WebUI「模型推理」一样处理整段音频，默认值也相同（音高算法默认 FCPE）。\n" +
                 "变调：半音数，升八度 +12、降八度 −12；男声转女声常用 +12。\n" +
                 "检索占比（检索特征占比）：用模型索引（.index）替换音色特征的比例，越高越像目标音色，太高可能吐字含糊；模型没有索引时不起作用。\n" +
                 "音量融合（输入源音量包络替换输出音量包络融合比例）：越靠近 1 越保留模型输出的音量起伏，越靠近 0 越跟随原音频。\n" +

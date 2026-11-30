@@ -6,6 +6,7 @@
 #include <exception>
 
 #include "common.hpp"
+#include "f0_models.hpp"
 #include "ivf_index.hpp"
 #include "native_decoder.hpp"
 #include "thread_pool.hpp"
@@ -112,6 +113,8 @@ EngineConfig EngineConfig::from_json(const Json& j) {
   c.phase_lock = j.bool_or("phase_lock", c.phase_lock);
   c.deterministic = j.bool_or("deterministic", c.deterministic);
   c.index_nprobe = static_cast<int>(j.num_or("index_nprobe", c.index_nprobe));
+  c.f0_method = f0_method_from(j.str_or("f0_method", f0_method_name(c.f0_method)));
+  c.rmvpe_dir = j.str_or("rmvpe_dir", "");
   BackendConfig def;
   def.threads = static_cast<int>(j.num_or("threads", def.threads));
   def.cache_dir = j.str_or("cache_dir", "");
@@ -140,6 +143,8 @@ Json EngineConfig::to_json() const {
   j.set("extra_time", extra_time);
   j.set("sid", sid);
   j.set("phase_lock", phase_lock);
+  j.set("f0_method", f0_method_name(f0_method));
+  if (!rmvpe_dir.empty()) j.set("rmvpe_dir", rmvpe_dir);
   j.set("hubert", backend_to_json(hubert));
   j.set("fcpe", backend_to_json(fcpe));
   j.set("synth", backend_to_json(synth));
@@ -183,6 +188,7 @@ void RvcEngine::unload() {
   loaded_ = false;
   hubert_.reset();
   fcpe_.reset();
+  rmvpe_.reset();
   enc_.reset();
   flow_.reset();
   dec_.clear();
@@ -195,6 +201,7 @@ void RvcEngine::load(const std::string& model_dir, const EngineConfig& cfg) {
   loaded_ = false;
   hubert_.reset();
   fcpe_.reset();
+  rmvpe_.reset();
   enc_.reset();
   flow_.reset();
   dec_.clear();
@@ -255,12 +262,14 @@ void RvcEngine::load(const std::string& model_dir, const EngineConfig& cfg) {
   int N16 = static_cast<int>(input_wav_res_.size());
   hubert_.reset(new OnnxModel(join_path(hdir, hg["fp32"].str()), cfg.hubert, {{"N", N16}}, "hubert_" + std::to_string(phone_dim_),
                               file_fingerprint(join_path(hdir, hman.str_or("data_file", "contentvec.bin")))));
-  Json fman = Json::parse(read_file(join_path(assets_, "fcpe/manifest.json")));
-  cent_table_.clear();
-  for (auto& v : fman["cent_table"].items()) cent_table_.push_back(static_cast<float>(v.num()));
-  fcpe_f0_min_ = static_cast<float>(fman["f0_min"].num());
-  int n16 = block_frame_16k_ + 800;
-  fcpe_.reset(new OnnxModel(join_path(assets_, "fcpe/" + fman["graph"].str()), cfg.fcpe, {{"T", n16 / 160 + 1}}, "fcpe"));
+  // pitch: only the network the chosen method needs
+  if (cfg.f0_method == F0Method::FCPE) {
+    fcpe_.reset(new FcpeModel(assets_, cfg.fcpe, f0_input() / 160 + 1, "fcpe"));
+  } else if (cfg.f0_method == F0Method::RMVPE) {
+    const std::string why = prepare_rmvpe(join_path(assets_, "rmvpe"), cfg.rmvpe_dir);
+    if (!why.empty()) throw Error(why);
+    rmvpe_.reset(new RmvpeModel(cfg.rmvpe_dir, cfg.fcpe, RmvpeMel::padded(RmvpeMel::frames(f0_input())), "rmvpe"));
+  }
   const Json& g = meta_["graphs"];
   int p_len = N16 / 160;
   int flow_head = std::max(skip_head_ - 24, 0);
@@ -345,7 +354,9 @@ std::vector<int> RvcEngine::compute_thread_ids() const {
     for (int t : v)
       if (t > 0 && std::find(ids.begin(), ids.end(), t) == ids.end()) ids.push_back(t);
   };
-  for (const OnnxModel* m : {hubert_.get(), fcpe_.get(), enc_.get(), flow_.get()})
+  const std::initializer_list<const OnnxModel*> sessions = {hubert_.get(), enc_.get(), flow_.get(),
+                                                             fcpe_ ? &fcpe_->session() : nullptr, rmvpe_ ? &rmvpe_->session() : nullptr};
+  for (const OnnxModel* m : sessions)
     if (m) add(m->thread_ids());
   for (auto& d : dec_) add(d.second->thread_ids());
   if (native_dec_) add(native_dec_->thread_ids());
@@ -377,7 +388,9 @@ Json RvcEngine::info() const {
     if (!m->warning().empty()) warn.push(m->warning());
   };
   add("hubert", hubert_.get());
-  add("fcpe", fcpe_.get());
+  if (fcpe_) add("fcpe", &fcpe_->session());
+  if (rmvpe_) add("rmvpe", &rmvpe_->session());
+  j.set("f0_method", f0_method_name(cfg_.f0_method));
   add("enc", enc_.get());
   add("flow", flow_.get());
   if (native_dec_) {
@@ -394,30 +407,45 @@ Json RvcEngine::info() const {
 }
 
 // ------------------------------------------------------------------ f0
-std::vector<float> RvcEngine::run_fcpe(const float* x16, int n) {
-  std::vector<float> mag;
-  stft_.process(x16, n, mag);
-  int T = stft_.frames(n), nb = stft_.bins();
-  std::vector<Ort::Value> in;
-  in.push_back(make_tensor<float>(mag.data(), mag.size(), {1, T, nb}));
-  auto out = fcpe_->run({"mag"}, in, {"latent"});
-  const float* lat = out[0].GetTensorData<float>();
-  int C = static_cast<int>(out[0].GetTensorTypeAndShapeInfo().GetShape()[2]);
-  std::vector<float> f0(static_cast<size_t>(T));
-  for (int t = 0; t < T; ++t) {
-    const float* y = lat + static_cast<size_t>(t) * C;
-    int imax = static_cast<int>(std::max_element(y, y + C) - y);
-    float conf = y[imax];
-    float num = 0, den = 0;
-    for (int k = imax - 4; k <= imax + 4; ++k) {
-      int kk = std::max(0, std::min(C - 1, k));
-      num += cent_table_[kk] * y[kk];
-      den += y[kk];
+// Samples the pitch method looks at: rtrvc.infer's f0_extractor_frame (the block plus 50 ms;
+// RMVPE rounds up to whole 32-frame mel windows), at most the whole input window.
+int RvcEngine::f0_input() const {
+  int n = block_frame_16k_ + 800;
+  if (cfg_.f0_method == F0Method::RMVPE) n = 5120 * ((n - 1) / 5120 + 1) - 160;
+  return std::min(n, static_cast<int>(input_wav_res_.size()));
+}
+
+std::vector<float> RvcEngine::run_f0(const float* x16, int n) {
+  switch (cfg_.f0_method) {
+    case F0Method::FCPE:
+      return fcpe_->infer(x16, n);
+    case F0Method::RMVPE:
+      return rmvpe_->infer(x16, n, 0.03f);
+    case F0Method::PM: {
+      // rtrvc.get_f0 "pm": parselmouth to_pitch_ac on the window with ceil(1.5 / 65 * 16000)
+      // zeros before and one more after, frames n / 160 + 1 (zero-filled or cut)
+      const int l_pad = 370, r_pad = l_pad + 1;
+      std::vector<double> xp(static_cast<size_t>(n + l_pad + r_pad), 0.0);
+      for (int i = 0; i < n; ++i) xp[l_pad + i] = x16[i];
+      PitchAcParams pp;
+      pp.time_step = 0.01;
+      pp.voicing_threshold = 0.6;
+      pp.pitch_floor = 65;
+      pp.pitch_ceiling = 1100;
+      const std::vector<double> f = pitch_ac(xp.data(), xp.size(), 16000, pp);
+      std::vector<float> f0(static_cast<size_t>(n / 160 + 1), 0.f);
+      for (size_t i = 0; i < f0.size() && i < f.size(); ++i) f0[i] = static_cast<float>(f[i]);
+      return f0;
     }
-    float v = conf > 0.006f ? 10.f * std::pow(2.f, (num / den) / 1200.f) : 0.f;
-    f0[t] = v < fcpe_f0_min_ ? 0.f : v;
+    case F0Method::HARVEST: {
+      // RVC's rtrvc.get_f0 "harvest" (one process): pyworld.harvest(50..1100 Hz, 10 ms), medfilt 3
+      std::vector<double> xd(x16, x16 + n);
+      std::vector<double> f = harvest_f0(xd.data(), xd.size(), 16000, 50.0, 1100.0, 10.0, false);
+      medfilt3(f);
+      return std::vector<float>(f.begin(), f.end());
+    }
   }
-  return f0;
+  return {};
 }
 
 // ------------------------------------------------------------------ NSF source
@@ -462,11 +490,11 @@ void RvcEngine::make_har(const float* f0, int L, int64_t start_frame, float* har
 std::vector<float> RvcEngine::infer(BlockStats& st) {
   const int N16 = static_cast<int>(input_wav_res_.size());
   const float* x = input_wav_res_.data();
-  const int n16 = block_frame_16k_ + 800;
+  const int n16 = f0_input();
   std::vector<float> f0raw;
   auto f0job = [&] {
     auto t = Clock::now();
-    f0raw = run_fcpe(x + N16 - n16, n16);
+    f0raw = run_f0(x + N16 - n16, n16);
     st.f0_ms = ms_since(t);
   };
   if (worker_) worker_->submit(f0job);
@@ -501,7 +529,7 @@ std::vector<float> RvcEngine::infer(BlockStats& st) {
     st.index_ms = ms_since(t);
   }
 
-  // pitch: get_f0_fcpe + get_f0_post + realtime cache
+  // pitch: get_f0 + get_f0_post + realtime cache
   const int p_len = N16 / 160;
   const float formant = params.formant.load();
   const double factor = std::pow(2.0, formant / 12.0);

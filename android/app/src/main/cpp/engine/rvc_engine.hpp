@@ -1,7 +1,8 @@
 // Realtime RVC voice conversion engine (block processor).
 //
 // Port of tools/rvc_mobile/rt_pipeline.py, which itself reproduces RVC's
-// realtime_gui.py audio_callback + infer/rtrvc.py with FCPE pitch extraction.
+// realtime_gui.py audio_callback + infer/rtrvc.py, with RVC's pitch methods (FCPE, PM, Harvest,
+// RMVPE; see f0.hpp).
 #pragma once
 
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "dsp.hpp"
+#include "f0.hpp"
 #include "noise_gate.hpp"
 #include "json.hpp"
 #include "ort_model.hpp"
@@ -24,6 +26,8 @@ namespace rvc {
 
 class IvfIndex;
 class NativeDecoder;
+class FcpeModel;
+class RmvpeModel;
 
 // Copies the app's current graph files into an imported model when its weight layout is
 // unchanged (models imported by an older version keep working with corrected graphs).
@@ -38,11 +42,14 @@ struct EngineConfig {
   bool phase_lock = false;      // experimental: NSF sine phase continuous across blocks
   bool deterministic = false;   // zero noise (tests)
   int index_nprobe = 0;         // 0 = value stored in the index
-  // FCPE concurrently with HuBERT. By default only when HuBERT runs on an accelerator (the
+  // Pitch method (RVC realtime GUI 音高算法). RMVPE needs its downloaded model in rmvpe_dir.
+  F0Method f0_method = F0Method::FCPE;
+  std::string rmvpe_dir;
+  // Pitch concurrently with HuBERT. By default only when HuBERT runs on an accelerator (the
   // CPU cores are idle meanwhile); on the CPU the two run one after the other with all
   // threads each, which measures the same and never puts more threads than cores to work.
   bool parallel_f0 = false;
-  BackendConfig hubert, fcpe, synth, dec;
+  BackendConfig hubert, fcpe, synth, dec;  // fcpe: the pitch network's session (FCPE or RMVPE)
 
   static EngineConfig from_json(const Json& j);
   Json to_json() const;
@@ -103,12 +110,12 @@ class RvcEngine {
   int tgt_sr_ = 40000, upp_ = 400, phone_dim_ = 768;
   float l_w_ = 1.f, l_b_ = 0.f;
   std::vector<float> g_;  // speaker embedding [gin]
-  std::vector<float> cent_table_;
-  float fcpe_f0_min_ = 32.7f;
   std::string model_dir_;
   double native_ms_ = 0;
 
-  std::unique_ptr<OnnxModel> hubert_, fcpe_, enc_, flow_;
+  std::unique_ptr<OnnxModel> hubert_, enc_, flow_;
+  std::unique_ptr<FcpeModel> fcpe_;
+  std::unique_ptr<RmvpeModel> rmvpe_;
   std::map<int, std::unique_ptr<OnnxModel>> dec_;  // by decoder length (formant changes it)
   std::unique_ptr<NativeDecoder> native_dec_;
   std::unique_ptr<IvfIndex> index_;
@@ -124,7 +131,6 @@ class RvcEngine {
   std::vector<float> cache_pitchf_;
   SincResampler res_in_, res_out_;
   std::map<int, SincResampler> res_formant_;
-  FcpeStft stft_;
   std::mt19937 rng_{1234};
   std::normal_distribution<float> normal_{0.f, 1.f};
   int64_t phase_frames_ = 0;
@@ -137,7 +143,9 @@ class RvcEngine {
   OnnxModel* dec_for(int rl2);
   std::string weights_salt_;  // fingerprint of weights.bin, for compiled-graph caches
   std::string dec_warning_;   // why the requested vocoder back end is not the one running
-  std::vector<float> run_fcpe(const float* x16, int n);
+  // rtrvc get_f0 before the unvoiced fill: Hz per 10 ms frame of the newest f0_input() samples.
+  int f0_input() const;
+  std::vector<float> run_f0(const float* x16, int n);
   std::vector<float> infer(BlockStats& st);
   void make_har(const float* f0, int L, int64_t start_frame, float* har);
 };

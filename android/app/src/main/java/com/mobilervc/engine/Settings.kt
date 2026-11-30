@@ -47,6 +47,7 @@ data class Settings(
     val fp16: Boolean = true,
     val threads: Int = 0,          // 0 = number of big cores
     val phaseLock: Boolean = false, // experimental (RVC restarts the sine phase every block)
+    val f0Method: String = "fcpe",  // 音高算法: "fcpe" | "pm" | "harvest" | "rmvpe" (RMVPE: downloaded)
     val sid: Int = 0,
     // audio
     val mode: AudioMode = AudioMode.LOCAL,
@@ -63,17 +64,20 @@ data class Settings(
     val convRmsMix: Float = 0.25f,
     val convProtect: Float = 0.33f,
     val convFormat: String = "wav",  // "wav" | "m4a"
+    val convF0Method: String = "fcpe",
 ) {
     /** Engine cfg of an offline conversion (CPU threads and the vocoder's precision as for realtime). */
-    fun offlineConfig(device: JSONObject?): JSONObject {
+    fun offlineConfig(ctx: Context, device: JSONObject?): JSONObject {
         val big = device?.optJSONArray("big_cores") ?: JSONArray()
         val nThreads = if (threads > 0) threads else autoThreads(big.length())
         return JSONObject().put("threads", nThreads).put("affinity", big).put("fp16", fp16).put("sid", sid)
+            .put("rmvpe_dir", RmvpeInstaller.dir(ctx).absolutePath)
     }
 
     fun offlineParams(): JSONObject = JSONObject()
         .put("pitch", convPitch).put("index_rate", convIndexRate.toDouble())
         .put("rms_mix_rate", convRmsMix.toDouble()).put("protect", convProtect.toDouble())
+        .put("f0_method", convF0Method)
 
     fun engineConfig(ctx: Context, device: JSONObject?): JSONObject {
         val big = device?.optJSONArray("big_cores") ?: JSONArray()
@@ -86,11 +90,14 @@ data class Settings(
             .put("extra_time", extraTime.toDouble())
             .put("sid", sid)
             .put("phase_lock", phaseLock)
+            .put("f0_method", f0Method)
+            .put("rmvpe_dir", RmvpeInstaller.dir(ctx).absolutePath)
             .put("threads", nThreads)
             .put("affinity", big)
             .put("cache_dir", ctx.cacheDir.resolve("accel_cache").absolutePath)
             .put("hubert", be(hubertBackend))
-            // threads: the engine's choice (all of them; FCPE runs before HuBERT, or beside an accelerator)
+            // the pitch network (FCPE or RMVPE); threads: the engine's choice (all of them; it runs
+            // before HuBERT, or beside an accelerator)
             .put("fcpe", JSONObject().put("backend", "cpu"))
             .put("synth", JSONObject().put("backend", "cpu").put("threads", nThreads))
             .put("dec", be(decBackend))
@@ -132,6 +139,7 @@ data class Settings(
                 fp16 = p.getBoolean("fp16", d.fp16),
                 threads = p.getInt("threads", d.threads),
                 phaseLock = p.getBoolean("phaseLock", d.phaseLock),
+                f0Method = p.getString("f0Method", d.f0Method)!!,
                 sid = p.getInt("sid", d.sid),
                 mode = runCatching { AudioMode.valueOf(p.getString("mode", d.mode.name)!!) }.getOrDefault(d.mode),
                 monitor = p.getBoolean("monitor", d.monitor),
@@ -148,6 +156,7 @@ data class Settings(
                 convRmsMix = p.getFloat("convRmsMix", d.convRmsMix),
                 convProtect = p.getFloat("convProtect", d.convProtect),
                 convFormat = p.getString("convFormat", d.convFormat)!!,
+                convF0Method = p.getString("convF0Method", d.convF0Method)!!,
             )
         }
 
@@ -168,7 +177,8 @@ data class Settings(
                 .putString("tab", s.tab.name)
                 .putInt("convPitch", s.convPitch).putFloat("convIndexRate", s.convIndexRate)
                 .putFloat("convRmsMix", s.convRmsMix).putFloat("convProtect", s.convProtect)
-                .putString("convFormat", s.convFormat)
+                .putString("convFormat", s.convFormat).putString("convF0Method", s.convF0Method)
+                .putString("f0Method", s.f0Method)
                 .apply()
         }
     }

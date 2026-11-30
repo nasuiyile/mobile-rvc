@@ -1,13 +1,14 @@
 // Offline (whole-file) conversion: port of RVC's 模型推理 path, infer/vc/modules.py vc_single +
-// infer/vc/pipeline.py Pipeline.pipeline, with FCPE pitch.
+// infer/vc/pipeline.py Pipeline.pipeline, with RVC's pitch methods (FCPE, PM, Harvest, RMVPE).
 //
 //   audio (16 kHz, peak <= 0.95) -> 48 Hz high-pass (filtfilt) -> split at the quietest points
-//   near every x_center s -> FCPE over the whole file -> per segment (x_pad s of reflected
+//   near every x_center s -> pitch over the whole file -> per segment (x_pad s of reflected
 //   context each side): HuBERT, index retrieval, protect, enc_p / flow / NSF-HiFiGAN -> concat
 //   -> RMS mix (half-second envelopes) -> scaled down if it would clip.
 //
 // Sizes differ from the PC only where memory demands it: segments are shorter (RVC itself picks
-// x_* per GPU memory), FCPE runs in long overlapping pieces on files over 5 minutes, and the
+// x_* per GPU memory), FCPE runs in long overlapping pieces on files over 5 minutes (RMVPE on
+// files over 30 s), and the
 // vocoder runs in overlapping pieces (its receptive field is ~12 frames, the overlap 24, so the
 // result is the same as decoding whole segments).
 #pragma once
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "dsp.hpp"
+#include "f0.hpp"
 #include "json.hpp"
 #include "ort_model.hpp"
 
@@ -29,6 +31,8 @@ namespace rvc {
 
 class IvfIndex;
 class NativeDecoder;
+class FcpeModel;
+class RmvpeModel;
 
 // SincResampler over an unbounded signal, piece by piece. The output is identical to
 // resampling the whole signal in one call (zero padding at both ends, same length), with
@@ -71,6 +75,7 @@ struct OfflineParams {
   float index_rate = 0.75f;    // 检索特征占比
   float rms_mix_rate = 0.25f;  // 输入源音量包络替换输出音量包络融合比例 (1 = keep the output's)
   float protect = 0.33f;       // 保护清辅音和呼吸声 (0.5 = off)
+  F0Method f0_method = F0Method::FCPE;  // 音高提取算法 (Harvest with the default filter_radius 3)
   bool deterministic = false;  // zero noise (tests)
   // configs/config.py x_pad / x_query / x_center / x_max, seconds (PC CPU: 1 / 6 / 38 / 41)
   int x_pad = 1, x_query = 4, x_center = 12, x_max = 14;
@@ -90,8 +95,10 @@ struct OfflineResult {
 class OfflinePipeline {
  public:
   // Loads its own sessions (ORT CPU, any length) and vocoder (native NEON when the model has a
-  // manifest, else ORT CPU). cpu: threads / affinity; fp16: NEON vocoder precision.
-  OfflinePipeline(const std::string& assets, const std::string& model_dir, const BackendConfig& cpu, bool fp16, int sid);
+  // manifest, else ORT CPU). cpu: threads / affinity; fp16: NEON vocoder precision. The pitch
+  // network loads with the first run that needs it; RMVPE from rmvpe_dir (install_rmvpe).
+  OfflinePipeline(const std::string& assets, const std::string& model_dir, const BackendConfig& cpu, bool fp16, int sid,
+                  const std::string& rmvpe_dir = "");
   ~OfflinePipeline();
   int tgt_sr() const { return tgt_sr_; }
   Json info() const;
@@ -103,7 +110,9 @@ class OfflinePipeline {
                     OfflineProgress* prog, float p0 = 0.f, float p1 = 1.f);
 
  private:
-  std::vector<float> fcpe(const float* x, int n);  // FCPEInfer.infer (local_argmax, 0.006)
+  // Pipeline.get_f0 up to the unvoiced fill: Hz per 10 ms frame of the padded audio
+  // (x: the filtered audio, pad: it with t_pad reflected on either side)
+  std::vector<float> get_f0(F0Method m, const std::vector<double>& x, const std::vector<float>& pad, int64_t t_pad, int64_t p_len);
   std::vector<float> fcpe_long(const float* x, int n);
   // Pipeline.vc for one segment; appends the output frames [keep0, keep1) to out.
   void vc(const float* seg, int n, const int64_t* pitch, const float* pitchf, int np, const OfflineParams& p, int keep_frames_each_side,
@@ -116,10 +125,11 @@ class OfflinePipeline {
   int tgt_sr_ = 40000, upp_ = 400, phone_dim_ = 768;
   float l_w_ = 1.f, l_b_ = 0.f;
   std::vector<float> g_;
-  std::vector<float> cent_table_;
-  float fcpe_f0_min_ = 32.7f;
-  FcpeStft stft_;
-  std::unique_ptr<OnnxModel> hubert_, fcpe_, enc_, flow_, dec_;
+  std::string assets_, rmvpe_dir_;
+  BackendConfig cpu_;
+  std::unique_ptr<OnnxModel> hubert_, enc_, flow_, dec_;
+  std::unique_ptr<FcpeModel> fcpe_;
+  std::unique_ptr<RmvpeModel> rmvpe_;
   std::unique_ptr<NativeDecoder> native_dec_;
   std::unique_ptr<IvfIndex> index_;
   std::mt19937 rng_{1234};
