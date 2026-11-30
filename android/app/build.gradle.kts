@@ -24,8 +24,8 @@ android {
         applicationId = "com.mobilervc"
         minSdk = 29          // AAudio input presets (VOICE_PERFORMANCE), AudioPolicy injection
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.1.10"
+        versionCode = 12
+        versionName = "0.1.11"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
